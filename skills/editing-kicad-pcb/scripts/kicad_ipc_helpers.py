@@ -1139,11 +1139,7 @@ while True:
             (g1, s1), (g2, s2) = links
             if g1 is g2 or not g1["alive"] or not g2["alive"]:
                 continue
-            if abs(g1["w"] - g2["w"]) > w_tol:
-                continue
             jx, jy = (g1["sx"], g1["sy"]) if s1 else (g1["ex"], g1["ey"])
-            if is_protected(net, jx, jy):
-                continue
             ox1, oy1 = (g1["ex"], g1["ey"]) if s1 else (g1["sx"], g1["sy"])
             ox2, oy2 = (g2["ex"], g2["ey"]) if s2 else (g2["sx"], g2["sy"])
             l1 = math.hypot(ox1 - jx, oy1 - jy)
@@ -1151,15 +1147,30 @@ while True:
             if l1 < 1 or l2 < 1:
                 continue
             dot = ((ox1 - jx) * (ox2 - jx) + (oy1 - jy) * (oy2 - jy)) / (l1 * l2)
-            if dot > -0.999:
-                continue
-            if s1:
-                g1["sx"], g1["sy"] = ox2, oy2
-            else:
-                g1["ex"], g1["ey"] = ox2, oy2
-            g1["dirty"] = True
-            g2["alive"] = False
-            merged_pass += 1
+            if dot <= -0.999:
+                if is_protected(net, jx, jy) or abs(g1["w"] - g2["w"]) > w_tol:
+                    continue
+                if s1:
+                    g1["sx"], g1["sy"] = ox2, oy2
+                else:
+                    g1["ex"], g1["ey"] = ox2, oy2
+                g1["dirty"] = True
+                g2["alive"] = False
+                merged_pass += 1
+            elif dot >= 0.999:
+                if l1 >= l2:
+                    longer, l_start, short, o_short = g1, s1, g2, (ox2, oy2)
+                else:
+                    longer, l_start, short, o_short = g2, s2, g1, (ox1, oy1)
+                if short["w"] <= longer["w"] + w_tol:
+                    short["alive"] = False
+                else:
+                    if l_start:
+                        longer["sx"], longer["sy"] = o_short
+                    else:
+                        longer["ex"], longer["ey"] = o_short
+                    longer["dirty"] = True
+                merged_pass += 1
 
     merged_total += merged_pass
     if merged_pass == 0:
