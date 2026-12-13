@@ -259,6 +259,85 @@ def check_3d_models(pcb_path: Path, text: str) -> dict:
     return {"ok": ok, "missing": sorted(missing), "broken": broken}
 
 
+def check_refdes_and_silk_hygiene(text: str) -> list[dict]:
+    """Flag connector refdes prefix mismatches, hidden/body-occluded refdes, and crowded refdes."""
+    conn_tokens = ("Connector_", "JST_", "Molex_", "PinHeader_", "PinSocket_", "USB_", "BarrelJack")
+    mech_prefixes = ("FID", "TP", "H", "MH")
+    findings: list[dict] = []
+    ref_boxes: list[tuple[str, str, float, float, float, float]] = []
+
+    for blk in extract_sexpr_blocks(text, "footprint"):
+        fm = re.match(r'\(footprint\s+"([^"]+)"', blk)
+        fp_name = fm.group(1) if fm else ""
+        rm = re.search(r'\(property\s+"Reference"\s+"([^"]+)"', blk)
+        ref = rm.group(1) if rm else ""
+        if not ref:
+            continue
+
+        at_fp = re.search(r'\(at\s+([-\d.]+)\s+([-\d.]+)(?:\s+([-\d.]+))?\)', blk)
+        fx = float(at_fp.group(1)) if at_fp else 0.0
+        fy = float(at_fp.group(2)) if at_fp else 0.0
+        frot = float(at_fp.group(3) or 0.0) if at_fp else 0.0
+
+        # 1. Connector footprint with non-connector refdes prefix
+        if any(tok in fp_name for tok in conn_tokens) and not ref.upper().startswith(("J", "P", "X", "CON")):
+            findings.append({"kind": "connector_refdes_mismatch", "ref": ref, "fp": fp_name, "message": f"{ref} uses connector footprint {fp_name}"})
+
+        # Extract Reference property block
+        ref_idx = blk.find('(property "Reference"')
+        ref_blk = ""
+        if ref_idx != -1:
+            ref_blks = extract_sexpr_blocks(blk[ref_idx:], "property")
+            ref_blk = ref_blks[0] if ref_blks else ""
+        is_hidden = "(hide yes)" in ref_blk
+        is_mech = any(ref.upper().startswith(p) for p in mech_prefixes)
+
+        # Pad span to detect large-body parts (e.g. inductors, connectors, ICs)
+        pad_pts: list[tuple[float, float]] = []
+        for pb in extract_sexpr_blocks(blk, "pad"):
+            pm = re.search(r'\(at\s+([-\d.]+)\s+([-\d.]+)', pb)
+            if pm:
+                pad_pts.append((float(pm.group(1)), float(pm.group(2))))
+        span = max((math.hypot(a[0] - b[0], a[1] - b[1]) for a in pad_pts for b in pad_pts), default=0.0)
+
+        if ref_blk:
+            am = re.search(r'\(at\s+([-\d.]+)\s+([-\d.]+)(?:\s+([-\d.]+))?\)', ref_blk)
+            rx_rel = float(am.group(1)) if am else 0.0
+            ry_rel = float(am.group(2)) if am else 0.0
+            rrot = float(am.group(3) or 0.0) if am else 0.0
+            rad = math.radians(-frot)
+            rx = fx + rx_rel * math.cos(rad) - ry_rel * math.sin(rad)
+            ry = fy + rx_rel * math.sin(rad) + ry_rel * math.cos(rad)
+
+            if not is_mech and (is_hidden or (span >= 4.0 and math.hypot(rx - fx, ry - fy) <= 0.8)):
+                findings.append({"kind": "hidden_or_occluded_refdes", "ref": ref, "fp": fp_name, "message": f"{ref} refdes is hidden or occluded inside body ({round(rx, 2)}, {round(ry, 2)})"})
+
+            if not is_hidden:
+                lm = re.search(r'\(layer\s+"([^"]+)"\)', ref_blk)
+                layer = lm.group(1) if lm else "F.SilkS"
+                sz = re.search(r'\(size\s+([-\d.]+)\s+([-\d.]+)\)', ref_blk)
+                cw = float(sz.group(1)) if sz else 1.0
+                ch = float(sz.group(2)) if sz else 1.0
+                tw = max(0.8, len(ref) * cw * 0.72)
+                th = max(0.8, ch * 1.05)
+                if int(round(abs(rrot))) % 180 == 90:
+                    tw, th = th, tw
+                ref_boxes.append((ref, layer, rx - tw * 0.5, ry - th * 0.5, rx + tw * 0.5, ry + th * 0.5))
+
+    for i in range(len(ref_boxes)):
+        r1, l1, x0, y0, x1, y1 = ref_boxes[i]
+        for j in range(i + 1, len(ref_boxes)):
+            r2, l2, a0, b0, a1, b1 = ref_boxes[j]
+            if l1 != l2:
+                continue
+            gap_x = max(a0 - x1, x0 - a1, 0.0)
+            gap_y = max(b0 - y1, y0 - b1, 0.0)
+            if math.hypot(gap_x, gap_y) < 0.20:
+                findings.append({"kind": "crowded_refdes", "ref": f"{r1}/{r2}", "fp": l1, "message": f"Refdes {r1} and {r2} on {l1} are crowded (<0.20mm gap)"})
+
+    return findings
+
+
 def audit_dfm_and_dfa(pcb_path: Path, geom: dict | None = None, text: str | None = None) -> dict:
     """Run all JLCPCB 4L DFM & DFA checks on a .kicad_pcb file (reusing parsed geom if provided)."""
     raw = text if text is not None else pcb_path.read_text(encoding="utf-8", errors="ignore")
@@ -273,4 +352,5 @@ def audit_dfm_and_dfa(pcb_path: Path, geom: dict | None = None, text: str | None
         "decoupling_proximity": check_decoupling_proximity(fps),
         "exposed_pad_paste": check_exposed_pad_paste(raw),
         "models_3d": check_3d_models(pcb_path, raw),
+        "refdes_silk_hygiene": check_refdes_and_silk_hygiene(raw),
     }

@@ -315,6 +315,8 @@ def print_report(
             print(f"      * WARNING: M3 keepout (<3.2mm): {hit['kind']} [{hit['net']}] @ ({hit['x']},{hit['y']}) dist={hit['dist_mm']}mm")
         for d in dp[:10]:
             print(f"      * WARNING: Far decoupling (>6.5mm): {d['ic']} ({d['rail']}) nearest {d['nearest_cap']} = {d['dist_mm']}mm")
+        for rh in dfm_q.get("refdes_silk_hygiene", [])[:10]:
+            print(f"      * WARNING: Refdes/silk hygiene [{rh['kind']}]: {rh['message']}")
         for e in ep[:10]:
             print(f"      * WARNING: Unsegmented exposed-pad paste: {e['ref']} ({e['size_mm'][0]}x{e['size_mm'][1]}mm)")
         if m3d.get("missing") or m3d.get("broken"):

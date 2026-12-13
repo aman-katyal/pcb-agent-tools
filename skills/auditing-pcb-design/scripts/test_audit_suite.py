@@ -597,6 +597,34 @@ class TestDfmAndDfaChecks(unittest.TestCase):
         self.assertEqual(res["vias_annular_below_0_15mm"], 2)
         self.assertEqual(res["silk_below_jlcpcb_floor"], 1)
 
+    def test_refdes_and_silk_hygiene(self) -> None:
+        from dfm_checks import check_refdes_and_silk_hygiene
+
+        pcb_txt = '''
+        (footprint "Connector_JST:JST_XH_B2B-XH-A_1x02_P2.50mm_Vertical"
+          (at 10 10 0)
+          (property "Reference" "R13" (at 0 0 0) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))
+          (pad "1" thru_hole rect (at 0 0) (size 1.7 2.0))
+          (pad "2" thru_hole oval (at 5 0) (size 1.7 2.0))
+        )
+        (footprint "Resistor_SMD:R_0603"
+          (at 20 20 0)
+          (property "Reference" "R1" (at 0 -1.5 0) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))
+          (pad "1" smd rect (at -0.8 0) (size 0.9 0.9))
+          (pad "2" smd rect (at 0.8 0) (size 0.9 0.9))
+        )
+        (footprint "Capacitor_SMD:C_0603"
+          (at 21.2 20 0)
+          (property "Reference" "C1" (at 0 -1.5 0) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))
+          (pad "1" smd rect (at -0.8 0) (size 0.9 0.9))
+          (pad "2" smd rect (at 0.8 0) (size 0.9 0.9))
+        )
+        '''
+        kinds = {h["kind"] for h in check_refdes_and_silk_hygiene(pcb_txt)}
+        self.assertIn("connector_refdes_mismatch", kinds)
+        self.assertIn("hidden_or_occluded_refdes", kinds)
+        self.assertIn("crowded_refdes", kinds)
+
     def test_tombstoning_esd_and_test_points(self) -> None:
         pcb_txt = _make_pcb(
             footprints=(

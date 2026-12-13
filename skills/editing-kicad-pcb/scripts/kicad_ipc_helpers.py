@@ -1076,6 +1076,46 @@ for fp in sorted(b.GetFootprints(), key=lambda f: f.GetReference()):
     _run_kicad_py(script)
 
 
+def cmd_render_closeups(args: argparse.Namespace) -> None:
+    """Render top/bottom 3D views via kicad-cli and crop overlapping quadrant closeups."""
+    from PIL import Image
+
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    kicad_cli = find_kicad_cli()
+    top_png = out_dir / "top.png"
+    bot_png = out_dir / "bottom.png"
+
+    if not args.skip_render:
+        for side, out_png in (("top", top_png), ("bottom", bot_png)):
+            res = subprocess.run(
+                [kicad_cli, "pcb", "render", "--side", side, "--width", str(args.size), "--height", str(args.size), "--quality", "high", "-o", str(out_png), str(args.pcb)],
+                capture_output=True, text=True,
+            )
+            if res.returncode != 0:
+                sys.exit(f"ERROR: kicad-cli render {side} failed:\n{res.stderr or res.stdout}")
+
+    created: list[Path] = []
+    for prefix, src in (("top", top_png), ("bot", bot_png)):
+        if not src.exists():
+            continue
+        im = Image.open(src)
+        w, h = im.size
+        mx, my = int(w * 0.55), int(h * 0.55)
+        sx, sy = int(w * 0.45), int(h * 0.45)
+        boxes = {
+            "tl": (0, 0, mx, my),
+            "tr": (sx, 0, w, my),
+            "bl": (0, sy, mx, h),
+            "br": (sx, sy, w, h),
+        }
+        for q, box in boxes.items():
+            dst = out_dir / f"{prefix}_{q}.png"
+            im.crop(box).save(dst)
+            created.append(dst)
+    print(f"Rendered closeups ({len(created)} crops) in {out_dir}")
+
+
 def cmd_inspect_nets(args: argparse.Namespace) -> None:
     """Headlessly dump tracks and vias on target nets, optionally filtered by bbox."""
     pcb = Path(args.pcb).resolve()
@@ -1337,6 +1377,12 @@ def main() -> None:
     ins.add_argument("--nets", nargs="+", required=True)
     ins.add_argument("--box", nargs=4, type=float, default=None, metavar=("X0", "Y0", "X1", "Y1"))
 
+    rc = sub.add_parser("render-closeups", help="Render top/bottom 3D PNGs and crop quadrant closeups")
+    rc.add_argument("pcb", type=Path)
+    rc.add_argument("--out-dir", type=Path, default=Path(".agents/state/renders"))
+    rc.add_argument("--size", type=int, default=2000)
+    rc.add_argument("--skip-render", action="store_true", help="Reuse existing top.png/bottom.png in --out-dir")
+
     args = parser.parse_args()
     {
         "status": cmd_status,
@@ -1365,6 +1411,7 @@ def main() -> None:
         "add-footprint": cmd_add_footprint,
         "inspect-fp": cmd_inspect_fp,
         "inspect-nets": cmd_inspect_nets,
+        "render-closeups": cmd_render_closeups,
     }[args.cmd](args)
 
 

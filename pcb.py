@@ -123,6 +123,7 @@ IPC_VERBS = (
     "add-footprint",
     "inspect-fp",
     "inspect-nets",
+    "render-closeups",
 )
 MUTATING_VERBS = {
     "widen-nets",
@@ -167,6 +168,7 @@ PCB_ARG_VERBS = {
     "add-footprint",
     "inspect-fp",
     "inspect-nets",
+    "render-closeups",
 }
 BOARD_DIR_VERBS = {"live-drc"}
 NO_ARG_VERBS = {"status", "free-grid", "check-via-in-pad", "widen-nets", "clean-dangling", "layout-check", "reload"}
