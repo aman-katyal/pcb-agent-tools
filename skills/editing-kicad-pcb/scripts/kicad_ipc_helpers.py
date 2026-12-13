@@ -982,7 +982,9 @@ def cmd_move_fp(args: argparse.Namespace) -> None:
     pcb = Path(args.pcb).resolve()
     if not pcb.is_file():
         sys.exit(f"ERROR: PCB file not found: {pcb}")
+    clean_stubs = bool(getattr(args, "clean_stubs", False))
     script = f"""
+import math
 import pcbnew
 
 pcb_path = {str(pcb)!r}
@@ -991,13 +993,58 @@ fps = {{f.GetReference(): f for f in b.GetFootprints()}}
 if {args.ref!r} not in fps:
     raise SystemExit(f"ERROR: Footprint {{{args.ref!r}}} not found")
 fp = fps[{args.ref!r}]
+old_pads = [
+    (pcbnew.ToMM(pad.GetPosition().x), pcbnew.ToMM(pad.GetPosition().y), pad.GetNetname())
+    for pad in fp.Pads() if pad.GetNetname()
+]
 if {args.x is not None} and {args.y is not None}:
     fp.SetPosition(pcbnew.VECTOR2I(pcbnew.FromMM({args.x!r}), pcbnew.FromMM({args.y!r})))
 if {args.rot is not None}:
     fp.SetOrientationDegrees({args.rot!r})
+
+removed_stubs = 0
+orphaned_stubs = []
+all_tracks = [t for t in b.GetTracks() if type(t).__name__ == "PCB_TRACK"]
+vias_by_pos = [
+    (t, pcbnew.ToMM(t.GetPosition().x), pcbnew.ToMM(t.GetPosition().y), t.GetNetname())
+    for t in b.GetTracks() if type(t).__name__ == "PCB_VIA"
+]
+for tr in all_tracks:
+    net = tr.GetNetname()
+    sx, sy = pcbnew.ToMM(tr.GetStart().x), pcbnew.ToMM(tr.GetStart().y)
+    ex, ey = pcbnew.ToMM(tr.GetEnd().x), pcbnew.ToMM(tr.GetEnd().y)
+    hit_start = any(math.hypot(sx - px, sy - py) <= 0.05 and net == pn for px, py, pn in old_pads)
+    hit_end = any(math.hypot(ex - px, ey - py) <= 0.05 and net == pn for px, py, pn in old_pads)
+    if not (hit_start or hit_end):
+        continue
+    length = math.hypot(ex - sx, ey - sy)
+    if {clean_stubs!r} and length <= 3.5:
+        b.Remove(tr)
+        removed_stubs += 1
+        ox, oy = (ex, ey) if hit_start else (sx, sy)
+        for v, vx, vy, vn in vias_by_pos:
+            if vn == net and math.hypot(vx - ox, vy - oy) <= 0.05:
+                still_used = any(
+                    t2 is not tr and t2.GetNetname() == net and (
+                        math.hypot(pcbnew.ToMM(t2.GetStart().x) - vx, pcbnew.ToMM(t2.GetStart().y) - vy) <= 0.05
+                        or math.hypot(pcbnew.ToMM(t2.GetEnd().x) - vx, pcbnew.ToMM(t2.GetEnd().y) - vy) <= 0.05
+                    )
+                    for t2 in b.GetTracks() if type(t2).__name__ == "PCB_TRACK"
+                )
+                if not still_used:
+                    b.Remove(v)
+    else:
+        orphaned_stubs.append(f"  [old-pad-stub] {{net}} ({{sx:.2f}},{{sy:.2f}})->({{ex:.2f}},{{ey:.2f}})")
+
 b.Save(pcb_path)
 p = fp.GetPosition()
-print(f"Moved {args.ref} -> ({{pcbnew.ToMM(p.x):.2f}}, {{pcbnew.ToMM(p.y):.2f}}) rot={{fp.GetOrientationDegrees()}}")
+print(f"Moved {args.ref} -> ({{pcbnew.ToMM(p.x):.2f}}, {{pcbnew.ToMM(p.y):.2f}}) rot={{fp.GetOrientationDegrees()}} removed_stubs={{removed_stubs}}")
+for line in orphaned_stubs[:12]:
+    print(line)
+for pad in fp.Pads():
+    if pad.GetNetname():
+        pp = pad.GetPosition()
+        print(f"  pad {{pad.GetNumber():<4}} [{{pad.GetNetname()}}] @ ({{pcbnew.ToMM(pp.x):.2f}}, {{pcbnew.ToMM(pp.y):.2f}})")
 """
     _run_kicad_py(script)
 
@@ -1438,6 +1485,7 @@ def main() -> None:
     mf.add_argument("--x", type=float, default=None)
     mf.add_argument("--y", type=float, default=None)
     mf.add_argument("--rot", type=float, default=None)
+    mf.add_argument("--clean-stubs", action="store_true", help="Remove <=3.5mm track stubs/vias anchored at old pad coordinates")
 
     pd = sub.add_parser("prune-dangling", help="Headlessly delete dangling track segments and vias reported by DRC")
     pd.add_argument("pcb", type=Path)
