@@ -124,6 +124,7 @@ IPC_VERBS = (
     "inspect-fp",
     "inspect-nets",
     "render-closeups",
+    "simplify-traces",
 )
 MUTATING_VERBS = {
     "widen-nets",
@@ -145,6 +146,7 @@ MUTATING_VERBS = {
     "set-track-width",
     "edit-track",
     "add-footprint",
+    "simplify-traces",
 }
 PCB_ARG_VERBS = {
     "route",
@@ -169,6 +171,7 @@ PCB_ARG_VERBS = {
     "inspect-fp",
     "inspect-nets",
     "render-closeups",
+    "simplify-traces",
 }
 BOARD_DIR_VERBS = {"live-drc"}
 NO_ARG_VERBS = {"status", "free-grid", "check-via-in-pad", "widen-nets", "clean-dangling", "layout-check", "reload"}

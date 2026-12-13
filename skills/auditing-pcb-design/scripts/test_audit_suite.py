@@ -310,6 +310,17 @@ class TestLayoutQualityChecks(unittest.TestCase):
         ]
         self.assertEqual(len(check_fragmented_traces(frag_segs)), 1)
 
+    def test_collinear_chains_and_close_via_pairs(self) -> None:
+        from layout_checks import check_close_via_pairs, check_collinear_chains
+
+        segs = [
+            {"x1": 0.0, "y1": 0.0, "x2": 5.0, "y2": 0.0, "width": 0.25, "layer": "F.Cu", "net": "SIG"},
+            {"x1": 5.0, "y1": 0.0, "x2": 10.0, "y2": 0.0, "width": 0.25, "layer": "F.Cu", "net": "SIG"},
+        ]
+        self.assertEqual(check_collinear_chains(segs)[0]["pairs"], 1)
+        vias = [{"x": 10.0, "y": 10.0, "net": "SIG"}, {"x": 11.5, "y": 10.0, "net": "SIG"}]
+        self.assertEqual(len(check_close_via_pairs(vias)), 1)
+
     def test_island_mode_names_and_integers_map_to_pcbnew_enums(self) -> None:
         self.assertEqual(parse_island_mode("always"), 0)
         self.assertEqual(parse_island_mode("never"), 1)

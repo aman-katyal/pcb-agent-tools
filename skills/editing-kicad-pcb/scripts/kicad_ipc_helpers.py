@@ -1076,6 +1076,109 @@ for fp in sorted(b.GetFootprints(), key=lambda f: f.GetReference()):
     _run_kicad_py(script)
 
 
+def cmd_simplify_traces(args: argparse.Namespace) -> None:
+    """Merge consecutive collinear same-width degree-2 track segments without moving pads/vias."""
+    pcb = Path(args.pcb).resolve()
+    if not pcb.is_file():
+        sys.exit(f"ERROR: PCB file not found: {pcb}")
+    script = f"""
+import math
+from collections import defaultdict
+import pcbnew
+
+board = pcbnew.LoadBoard({str(pcb)!r})
+tol_nm = pcbnew.FromMM(0.01)
+
+protected = defaultdict(list)
+for fp in board.GetFootprints():
+    for p in fp.Pads():
+        pos = p.GetPosition()
+        protected[p.GetNetname()].append((pos.x, pos.y))
+for tr in board.GetTracks():
+    if tr.Type() == pcbnew.PCB_VIA_T:
+        pos = tr.GetPosition()
+        protected[tr.GetNetname()].append((pos.x, pos.y))
+
+def is_protected(net, x, y):
+    return any(math.hypot(x - px, y - py) <= tol_nm for px, py in protected.get(net, ()))
+
+# Snapshot all PCB_TRACK segments into pure Python dicts to avoid SWIG pointer lifetime issues
+segs = []
+for tr in board.GetTracks():
+    if tr.GetClass() == "PCB_TRACK":
+        s, e = tr.GetStart(), tr.GetEnd()
+        segs.append({{
+            "tr": tr,
+            "net": tr.GetNetname(),
+            "layer": tr.GetLayerName(),
+            "sx": int(s.x), "sy": int(s.y),
+            "ex": int(e.x), "ey": int(e.y),
+            "w": int(tr.GetWidth()),
+            "alive": True,
+            "dirty": False,
+        }})
+
+merged_total = 0
+w_tol = pcbnew.FromMM(0.005)
+while True:
+    merged_pass = 0
+    by_nl = defaultdict(list)
+    for seg in segs:
+        if seg["alive"]:
+            by_nl[(seg["net"], seg["layer"])].append(seg)
+
+    for (net, _lay), nsegs in by_nl.items():
+        adj = defaultdict(list)
+        for seg in nsegs:
+            adj[(round(seg["sx"] / 10000), round(seg["sy"] / 10000))].append((seg, True))
+            adj[(round(seg["ex"] / 10000), round(seg["ey"] / 10000))].append((seg, False))
+
+        for _k, links in adj.items():
+            if len(links) != 2:
+                continue
+            (g1, s1), (g2, s2) = links
+            if g1 is g2 or not g1["alive"] or not g2["alive"]:
+                continue
+            if abs(g1["w"] - g2["w"]) > w_tol:
+                continue
+            jx, jy = (g1["sx"], g1["sy"]) if s1 else (g1["ex"], g1["ey"])
+            if is_protected(net, jx, jy):
+                continue
+            ox1, oy1 = (g1["ex"], g1["ey"]) if s1 else (g1["sx"], g1["sy"])
+            ox2, oy2 = (g2["ex"], g2["ey"]) if s2 else (g2["sx"], g2["sy"])
+            l1 = math.hypot(ox1 - jx, oy1 - jy)
+            l2 = math.hypot(ox2 - jx, oy2 - jy)
+            if l1 < 1 or l2 < 1:
+                continue
+            dot = ((ox1 - jx) * (ox2 - jx) + (oy1 - jy) * (oy2 - jy)) / (l1 * l2)
+            if dot > -0.999:
+                continue
+            if s1:
+                g1["sx"], g1["sy"] = ox2, oy2
+            else:
+                g1["ex"], g1["ey"] = ox2, oy2
+            g1["dirty"] = True
+            g2["alive"] = False
+            merged_pass += 1
+
+    merged_total += merged_pass
+    if merged_pass == 0:
+        break
+
+if merged_total:
+    for seg in segs:
+        if not seg["alive"]:
+            board.Remove(seg["tr"])
+        elif seg["dirty"]:
+            seg["tr"].SetStart(pcbnew.VECTOR2I(seg["sx"], seg["sy"]))
+            seg["tr"].SetEnd(pcbnew.VECTOR2I(seg["ex"], seg["ey"]))
+    pcbnew.ZONE_FILLER(board).Fill(board.Zones())
+    board.Save({str(pcb)!r})
+print(f"Merged {{merged_total}} collinear track segment(s).")
+"""
+    _run_kicad_py(script)
+
+
 def cmd_render_closeups(args: argparse.Namespace) -> None:
     """Render top/bottom 3D views via kicad-cli and crop overlapping quadrant closeups."""
     from PIL import Image
@@ -1383,6 +1486,9 @@ def main() -> None:
     rc.add_argument("--size", type=int, default=2000)
     rc.add_argument("--skip-render", action="store_true", help="Reuse existing top.png/bottom.png in --out-dir")
 
+    st = sub.add_parser("simplify-traces", help="Merge consecutive collinear same-width degree-2 track segments")
+    st.add_argument("pcb", type=Path)
+
     args = parser.parse_args()
     {
         "status": cmd_status,
@@ -1412,6 +1518,7 @@ def main() -> None:
         "inspect-fp": cmd_inspect_fp,
         "inspect-nets": cmd_inspect_nets,
         "render-closeups": cmd_render_closeups,
+        "simplify-traces": cmd_simplify_traces,
     }[args.cmd](args)
 
 

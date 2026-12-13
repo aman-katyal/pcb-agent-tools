@@ -1141,6 +1141,72 @@ def check_fragmented_traces(
     return hits
 
 
+def check_collinear_chains(segments: list[dict], tol_mm: float = 0.01) -> list[dict]:
+    """Flag consecutive collinear same-width segments on the same net/layer that should be one segment."""
+    by_nl: dict[tuple[str, str], list[dict]] = defaultdict(list)
+    for s in segments:
+        if s.get("net") and s.get("layer"):
+            by_nl[(s["net"], s["layer"])].append(s)
+
+    hits: list[dict] = []
+    for (net, lay), nsegs in sorted(by_nl.items()):
+        count = 0
+        sample: tuple[float, float] | None = None
+        for i in range(len(nsegs)):
+            s1 = nsegs[i]
+            l1 = math.hypot(s1["x2"] - s1["x1"], s1["y2"] - s1["y1"])
+            if l1 < 1e-4:
+                continue
+            for j in range(i + 1, len(nsegs)):
+                s2 = nsegs[j]
+                if abs(s1["width"] - s2["width"]) > 0.01:
+                    continue
+                l2 = math.hypot(s2["x2"] - s2["x1"], s2["y2"] - s2["y1"])
+                if l2 < 1e-4:
+                    continue
+                pts1 = ((s1["x1"], s1["y1"]), (s1["x2"], s1["y2"]))
+                pts2 = ((s2["x1"], s2["y1"]), (s2["x2"], s2["y2"]))
+                shared = next((a for a in pts1 for b in pts2 if math.hypot(a[0] - b[0], a[1] - b[1]) <= tol_mm), None)
+                if shared is None:
+                    continue
+                dot = abs(((s1["x2"] - s1["x1"]) * (s2["x2"] - s2["x1"]) + (s1["y2"] - s1["y1"]) * (s2["y2"] - s2["y1"])) / (l1 * l2))
+                if dot >= 0.999:
+                    count += 1
+                    if sample is None:
+                        sample = (round(shared[0], 2), round(shared[1], 2))
+        if count > 0 and sample is not None:
+            hits.append({"net": net, "layer": lay, "pairs": count, "x": sample[0], "y": sample[1]})
+    return hits
+
+
+def check_close_via_pairs(
+    vias: list[dict],
+    power_nets: set[str] | None = None,
+    max_dist_mm: float = 4.0,
+) -> list[dict]:
+    """Flag same-net signal via pairs closer than max_dist_mm (short layer ping-pong hops)."""
+    p_nets = power_nets or {"GND"}
+    by_net: dict[str, list[tuple[float, float]]] = defaultdict(list)
+    for v in vias:
+        net = v.get("net", "")
+        if net and net not in p_nets and net.upper() != "GND":
+            by_net[net].append((v["x"], v["y"]))
+
+    hits: list[dict] = []
+    for net, pts in sorted(by_net.items()):
+        for i in range(len(pts)):
+            for j in range(i + 1, len(pts)):
+                d = math.hypot(pts[i][0] - pts[j][0], pts[i][1] - pts[j][1])
+                if 0.05 < d < max_dist_mm:
+                    hits.append({
+                        "net": net,
+                        "dist_mm": round(d, 2),
+                        "x": round(pts[i][0], 2),
+                        "y": round(pts[i][1], 2),
+                    })
+    return hits
+
+
 def collect_layout_findings(lq: dict) -> list[dict]:
     """Normalize all layout quality findings into one uniform {check, kind, severity, net, layer, x, y, message} schema."""
     out: list[dict] = []
@@ -1188,6 +1254,10 @@ def collect_layout_findings(lq: dict) -> list[dict]:
         out.append({"check": "route_detours", "kind": "route_detour", "severity": "note", "net": item["net"], "layer": "", "x": None, "y": None, "message": f"{item['len_mm']}mm routed vs {item['mst_mm']}mm MST ({item['ratio']}x)"})
     for item in lq.get("fragmented_traces", []):
         out.append({"check": "fragmented_traces", "kind": "fragmented_trace", "severity": "note", "net": item["net"], "layer": "", "x": None, "y": None, "message": f"{item['segments']} segs for {item['len_mm']}mm (avg {item['avg_mm']}mm)"})
+    for item in lq.get("collinear_chains", []):
+        out.append({"check": "collinear_chains", "kind": "collinear_chain", "severity": "note", "net": item["net"], "layer": item["layer"], "x": item["x"], "y": item["y"], "message": f"{item['pairs']} collinear chained pair(s)"})
+    for item in lq.get("close_via_pairs", []):
+        out.append({"check": "close_via_pairs", "kind": "close_via_pair", "severity": "note", "net": item["net"], "layer": "F.Cu/B.Cu", "x": item["x"], "y": item["y"], "message": f"Via pair {item['dist_mm']}mm apart"})
     return out
 
 
@@ -1219,6 +1289,8 @@ def audit_layout_quality(pcb_path: Path) -> dict:
         "excessive_vias": check_excessive_vias(geom["vias"], geom["all_pads"], power_nets=roles["power"]),
         "route_detours": check_route_detours(geom["segments"], geom["all_pads"], power_nets=roles["power"]),
         "fragmented_traces": check_fragmented_traces(geom["segments"], power_nets=roles["power"]),
+        "collinear_chains": check_collinear_chains(geom["segments"]),
+        "close_via_pairs": check_close_via_pairs(geom["vias"], power_nets=roles["power"]),
         "_roles": {k: sorted(v) for k, v in roles.items()},
         "_geom": geom,
         "_raw_len": len(text),
