@@ -1,0 +1,669 @@
+#!/usr/bin/env python3
+"""
+Regression & Canary Test Wall for Purdue ROV PCB Audit Scripts.
+
+Proves two invariants:
+  1. True positives (real electrical/layout/BOM defects) are NEVER filtered out.
+  2. Known false positives (pad-escape stubs, teardrops, 3.3V logic traces) stay ignored.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPTS_DIR.parents[3]
+sys.path.insert(0, str(SCRIPTS_DIR))
+
+from audit_board import discover_project  # noqa: E402
+from dfm_checks import (  # noqa: E402
+    audit_dfm_and_dfa, check_3d_models, check_decoupling_proximity, check_esd_placement,
+    check_exposed_pad_paste, check_jlcpcb_dfm, check_mounting_hole_keepout,
+    check_test_points, check_tombstoning_risk,
+)
+from electrical_checks import audit_cross_board, audit_electrical_design, audit_schematics_and_bom  # noqa: E402
+from kicad_parse import analyze_pcb, parse_bom  # noqa: E402
+from export_jlcpcb import rotation_offset_for  # noqa: E402
+from jlcfootprint.boardfile import parse_kicad_pcb  # noqa: E402
+from layout_checks import (  # noqa: E402
+    audit_layout_quality, check_acute_angles, check_copper_balance, check_diff_pairs, check_netclass_widths,
+    check_non_octilinear, check_power_polygons, check_return_path_continuity, check_right_angles,
+    check_return_vias, check_signal_width_steps, check_stale_zones, check_switching_loops,
+    check_teardrops, check_via_in_pad, parse_pcb_geometry,
+)
+from verify_digikey_bom import audit_digikey_bom  # noqa: E402
+from refill_zones import parse_island_mode  # noqa: E402
+
+
+def _make_pcb(footprints: str = "", segments: str = "", zones: str = "") -> str:
+    return (
+        '(kicad_pcb (version 20241229)\n'
+        '\t(layers (0 "F.Cu" signal) (31 "B.Cu" signal))\n'
+        f"{footprints}\n{segments}\n{zones}\n)\n"
+    )
+
+
+class TestMustCatchAndMustIgnore(unittest.TestCase):
+    def test_long_thin_high_current_trace_caught_while_short_stub_filtered(self) -> None:
+        segs = (
+            '\t(segment (start 10.0 10.0) (end 13.5 10.0) (width 0.2) (layer "F.Cu") (net "+12V"))\n'
+            '\t(segment (start 20.0 20.0) (end 21.2 20.0) (width 0.2) (layer "F.Cu") (net "Net-(U1-SW1)"))\n'
+            '\t(segment (start 30.0 30.0) (end 35.0 30.0) (width 0.254) (layer "F.Cu") (net "+3.3V"))\n'
+            '\t(segment (start 40.0 40.0) (end 46.0 40.0) (width 0.127) (layer "F.Cu") (net "Net-(U1-BATP)"))\n'
+        )
+        with tempfile.TemporaryDirectory() as td:
+            pcb = Path(td) / "test.kicad_pcb"
+            pcb.write_text(_make_pcb(segments=segs), encoding="utf-8")
+            res = analyze_pcb(pcb, {}, 0.5)
+
+        self.assertIn("+12V", res["thin_power_nets"])
+        self.assertNotIn("Net-(U1-SW1)", res["thin_power_nets"])
+        self.assertNotIn("+3.3V", res["thin_power_nets"])
+        self.assertNotIn("Net-(U1-BATP)", res["thin_power_nets"])
+        self.assertEqual(len(res["filtered"]["short_power_stubs"]), 1)
+        self.assertEqual(res["filtered"]["low_current_rails"], 1)
+        self.assertEqual(res["filtered"]["sense_bias_nets"], 1)
+
+    def test_teardrops_skipped_while_real_pours_kept(self) -> None:
+        zones = (
+            '\t(zone (net "GND") (layer "In1.Cu") (uuid "1"))\n'
+            '\t(zone (net "+12V") (layer "F.Cu") (teardrop (enabled yes)) (uuid "2"))\n'
+        )
+        with tempfile.TemporaryDirectory() as td:
+            pcb = Path(td) / "test.kicad_pcb"
+            pcb.write_text(_make_pcb(zones=zones), encoding="utf-8")
+            res = analyze_pcb(pcb, {}, 0.5)
+
+        self.assertEqual(res["zones"], [("GND", "In1.Cu")])
+        self.assertTrue(res["has_gnd_zone"])
+        self.assertEqual(res["filtered"]["teardrop_zones"], 1)
+
+    def test_chained_thin_high_current_segments_caught(self) -> None:
+        segs = (
+            '\t(segment (start 10.0 10.0) (end 11.5 10.0) (width 0.2) (layer "F.Cu") (net "+12V"))\n'
+            '\t(segment (start 11.5 10.0) (end 13.0 10.0) (width 0.2) (layer "F.Cu") (net "+12V"))\n'
+        )
+        with tempfile.TemporaryDirectory() as td:
+            pcb = Path(td) / "test.kicad_pcb"
+            pcb.write_text(_make_pcb(segments=segs), encoding="utf-8")
+            res = analyze_pcb(pcb, {}, 0.5)
+
+        self.assertIn("+12V", res["thin_power_nets"])
+        self.assertEqual(res["thin_power_nets"]["+12V"]["thin_segments"], 2)
+
+    def test_island_removal_mode_keep_caught(self) -> None:
+        zones = (
+            '\t(zone (net "GND") (layer "In1.Cu") (uuid "1") (fill yes (island_removal_mode 1)))\n'
+            '\t(zone (net "+5V") (layer "F.Cu") (uuid "2") (fill yes (island_removal_mode 0)))\n'
+            '\t(zone (net "+12V") (layer "F.Cu") (teardrop (enabled yes)) (uuid "3") (fill yes (island_removal_mode 1)))\n'
+        )
+        with tempfile.TemporaryDirectory() as td:
+            pcb = Path(td) / "test.kicad_pcb"
+            pcb.write_text(_make_pcb(zones=zones), encoding="utf-8")
+            res = analyze_pcb(pcb, {}, 0.5)
+
+        self.assertEqual(res["island_mode_keep_zones"], [("GND", "In1.Cu")])
+
+    def test_same_board_molex_power_header_polarity_caught(self) -> None:
+        fps = (
+            '\t(footprint "Connector_Molex:Molex_Micro-Fit_3.0_43650-0200_1x02_P3.00mm_Horizontal"\n'
+            '\t\t(property "Reference" "J5")\n'
+            '\t\t(pad "1" thru_hole rect (net "GND"))\n'
+            '\t\t(pad "2" thru_hole oval (net "+12V"))\n'
+            '\t)\n'
+        )
+        with tempfile.TemporaryDirectory() as td:
+            pcb = Path(td) / "test.kicad_pcb"
+            pcb.write_text(_make_pcb(footprints=fps), encoding="utf-8")
+            res = audit_electrical_design(pcb, {})
+
+        self.assertTrue(any("J5" in f and "Pin 1=GND" in f for f in res["findings"]))
+
+    def test_stm32c542_pa9_i2c_sda_and_bq25798_floating_ce_caught(self) -> None:
+        fps = (
+            '\t(footprint "rov_logic:LQFP48-7X7"\n'
+            '\t\t(property "Reference" "U2")\n'
+            '\t\t(pad "22" smd rect (net "VCAP"))\n'
+            '\t\t(pad "30" smd rect (net "SDA"))\n'
+            '\t\t(pad "34" smd rect (net "SWDIO"))\n'
+            '\t\t(pad "37" smd rect (net "SWCLK"))\n'
+            '\t)\n'
+            '\t(footprint "Package_DFN_QFN:Texas_RQM0029A_VQFN-29_4x4mm_P0.4mm"\n'
+            '\t\t(property "Reference" "U1")\n'
+            '\t\t(property "Value" "BQ25798")\n'
+            '\t\t(pad "13" smd rect (net "CE"))\n'
+            '\t)\n'
+        )
+        with tempfile.TemporaryDirectory() as td:
+            pcb = Path(td) / "test.kicad_pcb"
+            pcb.write_text(_make_pcb(footprints=fps), encoding="utf-8")
+            res = audit_electrical_design(pcb, {})
+
+        joined = "\n".join(res["findings"])
+        self.assertIn("U2 pin 30 (PA9) is wired to 'SDA'", joined)
+        self.assertIn("U1 pin 13 (CE) net 'CE' has no pull-up/pull-down resistor", joined)
+
+    def test_stm32_lqfp48_and_boot0_and_hv_cap(self) -> None:
+        fps = (
+            '\t(footprint "rov_logic:LQFP48-7X7"\n'
+            '\t\t(property "Reference" "U2")\n'
+            '\t\t(property "Value" "STM32C542CCT6")\n'
+            '\t\t(pad "34" smd rect (net "PA13"))\n'
+            '\t\t(pad "37" smd rect (net "PA14"))\n'
+            '\t\t(pad "38" smd rect (net "SWCLK"))\n'
+            '\t)\n'
+            '\t(footprint "rov_logic:LQFP64"\n'
+            '\t\t(property "Reference" "U99")\n'
+            '\t\t(property "Value" "STM32F405")\n'
+            '\t\t(pad "38" smd rect (net "SWCLK"))\n'
+            '\t)\n'
+            '\t(footprint "Capacitor_SMD:C_0603_1608Metric"\n'
+            '\t\t(property "Reference" "C1")\n'
+            '\t\t(pad "1" smd rect (net "BOOT0"))\n'
+            '\t\t(pad "2" smd rect (net "+3.3V"))\n'
+            '\t)\n'
+            '\t(footprint "Capacitor_SMD:C_0603_1608Metric"\n'
+            '\t\t(property "Reference" "C2")\n'
+            '\t\t(pad "1" smd rect (net "+12V"))\n'
+            '\t\t(pad "2" smd rect (net "GND"))\n'
+            '\t)\n'
+        )
+        with tempfile.TemporaryDirectory() as td:
+            pcb = Path(td) / "test.kicad_pcb"
+            pcb.write_text(_make_pcb(footprints=fps), encoding="utf-8")
+            res = audit_electrical_design(pcb, {"C2": ("10uF", "C_0603")})
+
+        joined = "\n".join(res["findings"])
+        self.assertIn("U2 SWCLK is wired to pin 38", joined)
+        self.assertIn("U2 pin 22 (VCAP) is unconnected", joined)
+        self.assertNotIn("U99", joined)  # Non-LQFP-48 must not false-trigger
+        self.assertIn("C1 ties BOOT0 directly to 3.3V", joined)
+        self.assertIn("DC-BIAS/VOLTAGE: C2", joined)
+
+    def test_digikey_metric_vs_imperial_and_resistor_regex(self) -> None:
+        dk_csv = (
+            "Manufacturer Part Number,Description,Availability,Stock Status,Requested Quantity 1,Digi-Key Part Number 1,Unit Price 1,Customer Reference,Reference Designator,Original Part numbers\n"
+            "MPN_0201_CAP,CAP CER 0.1UF 25V X7R 0201 (0603 Metric),100,In Stock,1,DK1,0.05,C1,,\n"
+            "MPN_RES_0603,RES 100 OHM 1% 1/10W 0603,100,In Stock,1,DK2,0.02,R1,,\n"
+            "MPN_RES_OOS,RES 10K OHM 1% 1/10W 0603,0,Normally Stocking,1,DK3,0.02,R2,,\n"
+        )
+        kbom_csv = (
+            '"Refs","Value","Footprint","Qty","DNP"\n'
+            '"C1","0.1 uF","Capacitor_SMD:C_0201_0603Metric","1",""\n'
+            '"R1","100","Resistor_SMD:R_0603_1608Metric","1",""\n'
+            '"R2","10k","Resistor_SMD:R_0603_1608Metric","1",""\n'
+        )
+        with tempfile.TemporaryDirectory() as td:
+            dk = Path(td) / "dk.csv"
+            kb = Path(td) / "kb.csv"
+            dk.write_text(dk_csv, encoding="utf-8")
+            kb.write_text(kbom_csv, encoding="utf-8")
+            res = audit_digikey_bom(dk, kb, None)
+
+        self.assertEqual(res["critical"], [])  # 0201 (0603 Metric) on 0201 pad + 100 ohm 1/10W 0603 must NOT false-trigger
+        self.assertEqual(len(res["out_of_stock"]), 1)
+        self.assertIn("MPN_RES_OOS", res["out_of_stock"][0])
+
+
+class TestLiveRepoCanaries(unittest.TestCase):
+    def test_float_board_defects_resolved_canary(self) -> None:
+        float_dir = REPO_ROOT / "X19-Float-Board"
+        charger_dir = REPO_ROOT / "X-19-Float-Battery-Charging-Board"
+        bom_path = REPO_ROOT / "docs" / "bom.csv"
+        if not (float_dir.exists() and charger_dir.exists() and bom_path.exists()):
+            self.skipTest("Repo board files not present")
+
+        _, _, pcb_path = discover_project(float_dir)
+        bom = parse_bom(bom_path)
+        sch_bom = audit_schematics_and_bom(float_dir, bom)
+        pcb = analyze_pcb(pcb_path, bom, 0.5)
+        elec = audit_electrical_design(pcb_path, bom)
+        cross = audit_cross_board(float_dir.name, pcb, elec, charger_dir, discover_project)
+
+        self.assertEqual(sch_bom["placeholder_values"], [])
+        self.assertEqual(elec["findings"], [])
+        self.assertFalse(any("REVERSE POLARITY" in c for c in cross))
+
+    def test_charger_digikey_bom_canary(self) -> None:
+        dk = REPO_ROOT / "docs" / "digikey-bom-charger.csv"
+        kb = REPO_ROOT / "docs" / "bom-charger.csv"
+        pcb = REPO_ROOT / "X-19-Float-Battery-Charging-Board" / "board-template.kicad_pcb"
+        if not (dk.exists() and kb.exists() and pcb.exists()):
+            self.skipTest("Charger DigiKey BOM canary files not present")
+
+        res = audit_digikey_bom(dk, kb, pcb)
+        joined = "\n".join(res["critical"])
+        self.assertIn("CC0603ZRY5V7BB105", joined)
+        self.assertIn("CC0603MRX5R8BB106", joined)
+        self.assertIn("Footprint mismatch on C21", joined)
+        self.assertEqual(len(res["out_of_stock"]), 2)
+
+    def test_charger_board_pa9_sda_and_ce_canary(self) -> None:
+        charger_dir = REPO_ROOT / "X-19-Float-Battery-Charging-Board"
+        bom_path = REPO_ROOT / "docs" / "bom-charger.csv"
+        if not (charger_dir.exists() and bom_path.exists()):
+            self.skipTest("Charger board canary files not present")
+        _, _, pcb_path = discover_project(charger_dir)
+        elec = audit_electrical_design(pcb_path, parse_bom(bom_path))
+        joined = "\n".join(elec["findings"])
+        self.assertIn("Microcontroller1 pin 30 (PA9) is wired to 'SDA'", joined)
+        self.assertIn("U1 pin 13 (CE) net 'CE' has no pull-up/pull-down resistor", joined)
+
+
+class TestLayoutQualityChecks(unittest.TestCase):
+    def test_acute_angles_and_octilinear(self) -> None:
+        segs = [
+            {"x1": 0.0, "y1": 0.0, "x2": 10.0, "y2": 0.0, "width": 0.25, "layer": "F.Cu", "net": "N1"},
+            {"x1": 10.0, "y1": 0.0, "x2": 7.0, "y2": 3.0, "width": 0.25, "layer": "F.Cu", "net": "N1"},
+            {"x1": 0.0, "y1": 10.0, "x2": 5.0, "y2": 12.0, "width": 0.25, "layer": "F.Cu", "net": "N2"},
+        ]
+        acute = check_acute_angles(segs)
+        self.assertEqual(len(acute), 1)
+        self.assertAlmostEqual(acute[0]["angle_deg"], 45.0, delta=0.5)
+        non_oct = check_non_octilinear(segs)
+        self.assertEqual(len(non_oct), 1)
+        self.assertEqual(non_oct[0]["net"], "N2")
+
+    def test_right_angles_are_flagged_only_on_current_carrying_bare_copper(self) -> None:
+        segs = [
+            {"x1": 0.0, "y1": 0.0, "x2": 10.0, "y2": 0.0, "width": 0.6, "layer": "F.Cu", "net": "PWR"},
+            {"x1": 10.0, "y1": 0.0, "x2": 10.0, "y2": 10.0, "width": 0.6, "layer": "F.Cu", "net": "PWR"},
+            {"x1": 30.0, "y1": 0.0, "x2": 40.0, "y2": 0.0, "width": 0.25, "layer": "F.Cu", "net": "SIG"},
+            {"x1": 40.0, "y1": 0.0, "x2": 38.0, "y2": 2.0, "width": 0.25, "layer": "F.Cu", "net": "SIG"},
+            {"x1": 0.0, "y1": 20.0, "x2": 10.0, "y2": 20.0, "width": 0.2, "layer": "F.Cu", "net": "NARROW"},
+            {"x1": 10.0, "y1": 20.0, "x2": 10.0, "y2": 30.0, "width": 0.2, "layer": "F.Cu", "net": "NARROW"},
+        ]
+        right = check_right_angles(segs)
+        self.assertEqual([hit["net"] for hit in right], ["PWR", "NARROW"])
+        self.assertEqual(right[0]["widths_mm"], [0.6])
+
+        vias = [{"x": 10.0, "y": 0.0, "size": 0.6, "drill": 0.3, "net": "PWR"}]
+        pads = [
+            {"ref": "U1", "pad": "1", "x": 40.0, "y": 0.0, "net": "SIG"},
+            {"ref": "U2", "pad": "1", "x": 10.0, "y": 20.0, "net": "NARROW"},
+        ]
+        self.assertEqual(check_right_angles(segs, vias=vias, pads=pads), [])
+        self.assertEqual(check_acute_angles(segs, vias=vias, pads=pads), [])
+
+    def test_excessive_vias_detours_and_fragmented_traces(self) -> None:
+        from layout_checks import check_excessive_vias, check_fragmented_traces, check_route_detours
+
+        pads = [{"x": 0.0, "y": 0.0, "net": "SIG"}, {"x": 20.0, "y": 0.0, "net": "SIG"}]
+        vias = [{"x": float(i), "y": 0.0, "net": "SIG"} for i in range(1, 5)]
+        self.assertEqual(len(check_excessive_vias(vias, pads)), 1)
+        self.assertEqual(check_excessive_vias(vias[:2], pads), [])
+
+        detour_segs = [
+            {"x1": 0.0, "y1": 0.0, "x2": 0.0, "y2": 20.0, "width": 0.2, "layer": "F.Cu", "net": "SIG"},
+            {"x1": 0.0, "y1": 20.0, "x2": 20.0, "y2": 20.0, "width": 0.2, "layer": "F.Cu", "net": "SIG"},
+            {"x1": 20.0, "y1": 20.0, "x2": 20.0, "y2": 0.0, "width": 0.2, "layer": "F.Cu", "net": "SIG"},
+        ]
+        self.assertEqual(len(check_route_detours(detour_segs, pads)), 1)
+
+        frag_segs = [
+            {"x1": float(i), "y1": 0.0, "x2": float(i + 1), "y2": 0.0, "width": 0.2, "layer": "F.Cu", "net": "SIG"}
+            for i in range(25)
+        ]
+        self.assertEqual(len(check_fragmented_traces(frag_segs)), 1)
+
+    def test_island_mode_names_and_integers_map_to_pcbnew_enums(self) -> None:
+        self.assertEqual(parse_island_mode("always"), 0)
+        self.assertEqual(parse_island_mode("never"), 1)
+        self.assertEqual(parse_island_mode("area"), 2)
+        self.assertEqual(parse_island_mode("unchanged"), -1)
+        self.assertEqual(parse_island_mode("0"), 0)
+        self.assertEqual(parse_island_mode("-1"), -1)
+        with self.assertRaises(Exception):
+            parse_island_mode("bogus")
+
+    def test_diff_pair_skew_and_via_in_pad(self) -> None:
+        segs = [
+            {"x1": 0.0, "y1": 0.0, "x2": 10.0, "y2": 0.0, "width": 0.25, "layer": "F.Cu", "net": "USB_DP1"},
+            {"x1": 0.0, "y1": 2.0, "x2": 15.0, "y2": 2.0, "width": 0.25, "layer": "B.Cu", "net": "USB_DN1"},
+        ]
+        vias = [{"x": 5.0, "y": 2.0, "size": 0.6, "drill": 0.3, "net": "USB_DN1"}]
+        dps = check_diff_pairs(segs, vias)
+        self.assertEqual(len(dps), 1)
+        self.assertEqual(dps[0]["skew_mm"], 5.0)
+        self.assertEqual((dps[0]["pos_vias"], dps[0]["neg_vias"]), (0, 1))
+
+        pads = [{"ref": "C1", "pad": "1", "x": 5.0, "y": 2.0, "net": "USB_DN1"}]
+        self.assertEqual(len(check_via_in_pad(pads, vias)), 1)
+        pads_off = [{"ref": "C1", "pad": "1", "x": 6.0, "y": 2.0, "net": "USB_DN1"}]
+        self.assertEqual(len(check_via_in_pad(pads_off, vias)), 0)
+
+    def test_power_polygons_split(self) -> None:
+        zones = [{"net": "12 V", "layers": ["F.Cu"]}]
+        segs = [{"x1": 0.0, "y1": 0.0, "x2": 5.0, "y2": 0.0, "width": 0.3, "layer": "F.Cu", "net": "5 V"}]
+        res = check_power_polygons(zones, segs)
+        self.assertEqual(res["with_outer_polygon"], ["12 V"])
+        self.assertEqual(res["trace_only"], ["5 V"])
+
+    def test_signal_width_steps(self) -> None:
+        segs = [
+            {"x1": 0.0, "y1": 0.0, "x2": 5.0, "y2": 0.0, "width": 0.2, "layer": "F.Cu", "net": "/rf/RF MISO"},
+            {"x1": 5.0, "y1": 0.0, "x2": 10.0, "y2": 0.0, "width": 0.25, "layer": "F.Cu", "net": "/rf/RF MISO"},
+            {"x1": 0.0, "y1": 2.0, "x2": 5.0, "y2": 2.0, "width": 0.25, "layer": "F.Cu", "net": "3.3 V"},
+            {"x1": 5.0, "y1": 2.0, "x2": 10.0, "y2": 2.0, "width": 0.6, "layer": "F.Cu", "net": "3.3 V"},
+        ]
+        res = check_signal_width_steps(segs)
+        self.assertEqual(res, [{"net": "/rf/RF MISO", "widths_mm": [0.2, 0.25]}])
+
+    def test_netclass_return_path_switching_and_rotations(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pro = Path(td) / "b.kicad_pro"
+            pcb = Path(td) / "b.kicad_pcb"
+            pro.write_text('{"net_settings":{"classes":[{"name":"Power","track_width":0.5}],"netclass_patterns":[{"pattern":"12V*","netclass":"Power"}]}}', encoding="utf-8")
+            nc = check_netclass_widths(pcb, [{"net": "12V_IN", "layer": "F.Cu", "width": 0.25}])
+            self.assertEqual(len(nc), 1)
+            self.assertEqual(nc[0]["netclass"], "Power")
+
+        zones = [{"net": "GND", "layers": ["In1.Cu"], "filled_polys": {"In1.Cu": [[(0, 0), (10, 0), (10, 10), (0, 10)]]}}]
+        segs = [{"x1": 5.0, "y1": 5.0, "x2": 18.0, "y2": 5.0, "width": 0.25, "layer": "F.Cu", "net": "USB_DP1"}]
+        rpc = check_return_path_continuity(zones, segs, max_unreferenced_mm=2.0)
+        self.assertEqual(len(rpc), 1)
+        self.assertGreater(rpc[0]["unreferenced_mm"], 7.5)
+
+        sw_segs = [
+            {"x1": 0.0, "y1": 0.0, "x2": 20.0, "y2": 0.0, "width": 0.5, "layer": "F.Cu", "net": "Net-(U5-SW)"},
+            {"x1": 20.0, "y1": 0.0, "x2": 20.0, "y2": 10.0, "width": 0.5, "layer": "F.Cu", "net": "Net-(U5-SW)"},
+            {"x1": 0.0, "y1": 0.0, "x2": 20.0, "y2": 10.0, "width": 0.25, "layer": "F.Cu", "net": "SWCLK"},
+        ]
+        swl = check_switching_loops(sw_segs, [], max_area_mm2=50.0)
+        self.assertEqual([x["net"] for x in swl], ["Net-(U5-SW)"])
+
+        off = rotation_offset_for("Package_TO_SOT_SMD:SOT-23-5", "C51118", {"C51118": {"SOT-23-5*": 270.0}}, {"SOT-23*": 180.0})
+        self.assertEqual(off, 270.0)
+
+    def test_stale_zones_geom_reuse_and_jlcfootprint(self) -> None:
+        stale = check_stale_zones([
+            {"net": "GND", "layers": ["B.Cu"], "filled_area_mm2": {"B.Cu": 0.0}},
+            {"net": "12 V", "layers": ["F.Cu"], "filled_area_mm2": {"F.Cu": 120.0}},
+        ])
+        self.assertEqual(stale, [{"net": "GND", "layers": ["B.Cu"]}])
+
+        pcb_txt = _make_pcb(
+            footprints='(footprint "R:R_0603" (at 10 10 0) (property "Reference" "R1") (pad "1" smd rect (at -0.8 0) (size 0.8 0.8) (layers "F.Cu")))',
+            zones='\t(zone (layer "F.Cu") (keepout (tracks not_allowed)))',
+        )
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "g.kicad_pcb"
+            p.write_text(pcb_txt, encoding="utf-8")
+            lq = audit_layout_quality(p)
+            self.assertEqual(lq["stale_zones"], [])
+            dfm = audit_dfm_and_dfa(p, geom=lq.pop("_geom"))
+            self.assertIn("models_3d", dfm)
+            jb = parse_kicad_pcb(str(p))
+            self.assertEqual(len(jb), 1)
+
+    def test_teardrops_return_vias_and_copper_balance(self) -> None:
+        self.assertEqual(check_teardrops('(zone (teardrop (enabled yes)))'), 1)
+        self.assertEqual(check_teardrops('(zone (net "GND"))'), 0)
+        self.assertEqual(check_teardrops('(via (at 0 0) (teardrops (best_length_ratio 0.5) (enabled yes)))'), 1)
+        self.assertEqual(check_teardrops('(pad "1" smd rect (teardrops (enabled no)))'), 0)
+
+        segs = [
+            {"x1": 0.0, "y1": 0.0, "x2": 5.0, "y2": 0.0, "width": 0.25, "layer": "F.Cu", "net": "USB_DP1"},
+            {"x1": 5.0, "y1": 0.0, "x2": 10.0, "y2": 0.0, "width": 0.25, "layer": "B.Cu", "net": "USB_DP1"},
+        ]
+        vias_missing = [{"x": 5.0, "y": 0.0, "size": 0.6, "drill": 0.3, "net": "USB_DP1"}]
+        self.assertEqual(len(check_return_vias(segs, vias_missing, max_dist_mm=3.0)), 1)
+        vias_ok = vias_missing + [{"x": 6.0, "y": 0.0, "size": 0.6, "drill": 0.3, "net": "GND"}]
+        self.assertEqual(len(check_return_vias(segs, vias_ok, max_dist_mm=3.0)), 0)
+
+        zones = [{"net": "12 V", "layers": ["F.Cu"], "filled_area_mm2": {"F.Cu": 500.0}}]
+        cb = check_copper_balance(zones, [], outline_area_mm2=1000.0)
+        self.assertEqual(cb["by_layer_pct"]["F.Cu"], 50.0)
+        self.assertTrue(any("B.Cu" in w for w in cb["warnings"]))
+
+    def test_redundant_fat_traces(self) -> None:
+        from layout_checks import check_redundant_fat_traces, check_split_power_zones
+
+        zones = [
+            {"net": "GND", "layers": ["In1.Cu"], "filled_area_mm2": {"In1.Cu": 5000.0}, "filled_polys": {}},
+            {
+                "net": "Net-(J5-Pin_1)",
+                "layers": ["F.Cu"],
+                "filled_area_mm2": {"F.Cu": 100.0},
+                "filled_polys": {"F.Cu": [[(160.0, 125.0), (185.0, 125.0), (185.0, 135.0), (160.0, 135.0)]]},
+            },
+            {
+                "net": "3.3 V",
+                "layers": ["B.Cu"],
+                "filled_area_mm2": {"B.Cu": 120.0},
+                "filled_polys": {
+                    "B.Cu": [
+                        [(100.0, 80.0), (110.0, 80.0), (110.0, 90.0), (100.0, 90.0)],
+                        [(120.0, 80.0), (122.0, 80.0), (122.0, 82.0), (120.0, 82.0)],
+                    ]
+                },
+            },
+        ]
+        segs = [
+            {"net": "GND", "layer": "F.Cu", "x1": 170.0, "y1": 128.0, "x2": 178.0, "y2": 128.0, "width": 2.0},
+            {"net": "Net-(J5-Pin_1)", "layer": "F.Cu", "x1": 165.0, "y1": 130.0, "x2": 175.0, "y2": 130.0, "width": 0.6},
+            # 0.40mm chopped chain buried inside 3.3 V B.Cu pour -> caught as pour_chain_in_same_net_pour
+            {"net": "3.3 V", "layer": "B.Cu", "x1": 102.0, "y1": 85.0, "x2": 104.0, "y2": 85.0, "width": 0.4},
+            {"net": "3.3 V", "layer": "B.Cu", "x1": 104.0, "y1": 85.0, "x2": 106.0, "y2": 85.0, "width": 0.4},
+            {"net": "SIG_A", "layer": "F.Cu", "x1": 10.0, "y1": 10.0, "x2": 20.0, "y2": 10.0, "width": 0.2},
+        ]
+        hits = check_redundant_fat_traces(zones, segs)
+        kinds = {h["kind"] for h in hits}
+        self.assertEqual(kinds, {"outer_gnd_strap", "trace_in_same_net_pour", "pour_chain_in_same_net_pour"})
+        splits = check_split_power_zones(zones)
+        self.assertEqual([s["net"] for s in splits], ["3.3 V"])
+
+    def test_padless_pour_artifacts_stacked_blobs_and_vbat_polygons(self) -> None:
+        from layout_checks import (
+            check_overlapping_or_blob_traces,
+            check_padless_pour_artifacts,
+            check_power_polygons,
+        )
+
+        zones = [
+            {
+                "net": "GND",
+                "layers": ["In1.Cu"],
+                "filled_area_mm2": {"In1.Cu": 5000.0},
+                "filled_polys": {},
+            },
+            {
+                "net": "GND",
+                "layers": ["F.Cu", "B.Cu"],
+                "filled_area_mm2": {"F.Cu": 2000.0, "B.Cu": 2000.0},
+                "filled_polys": {
+                    "F.Cu": [[(160.0, 110.0), (175.0, 110.0), (175.0, 125.0), (160.0, 125.0)]],
+                    "B.Cu": [[(160.0, 110.0), (175.0, 110.0), (175.0, 125.0), (160.0, 125.0)]],
+                },
+            },
+        ]
+        segs_padless = [
+            # Padless 2-via GND bridge (matches uploaded orphaned loop) -> MUST FLAG
+            {"net": "GND", "layer": "F.Cu", "x1": 166.3, "y1": 118.15, "x2": 168.0, "y2": 118.15, "width": 0.2},
+            {"net": "GND", "layer": "B.Cu", "x1": 166.3, "y1": 118.15, "x2": 168.8, "y2": 118.50, "width": 0.4},
+            # Real pad-connected GND fanout -> MUST IGNORE
+            {"net": "GND", "layer": "F.Cu", "x1": 100.0, "y1": 100.0, "x2": 101.0, "y2": 100.0, "width": 0.25},
+        ]
+        vias = [
+            {"x": 166.3, "y": 118.15, "size": 0.6, "drill": 0.3, "net": "GND"},
+            {"x": 168.8, "y": 118.50, "size": 0.6, "drill": 0.3, "net": "GND"},
+            {"x": 120.0, "y": 120.0, "size": 0.6, "drill": 0.3, "net": "GND"},  # standalone stitch via (0 segs) -> MUST IGNORE
+        ]
+        pads = [{"ref": "C1", "pad": "2", "kind": "smd", "x": 100.0, "y": 100.0, "w": 0.8, "h": 0.8, "rot": 0.0, "net": "GND"}]
+        padless = check_padless_pour_artifacts(zones, segs_padless, vias, pads)
+        self.assertEqual(len(padless), 1)
+        self.assertEqual(padless[0]["net"], "GND")
+        self.assertEqual(padless[0]["segments"], 2)
+        self.assertEqual(padless[0]["vias"], 2)
+
+        # Stacked parallel + oversized >1.2mm non-GND traces (matches Q1-Q2 VBAT_PROT blob) -> MUST FLAG
+        # 45/90 deg corner joints + normal 0.80mm power trace -> MUST IGNORE
+        blob_segs = [
+            {"net": "/PWR/VBAT_PROT", "layer": "B.Cu", "x1": 150.0, "y1": 131.21, "x2": 154.5, "y2": 131.21, "width": 1.50},
+            {"net": "/PWR/VBAT_PROT", "layer": "B.Cu", "x1": 150.0, "y1": 130.40, "x2": 154.5, "y2": 130.40, "width": 0.80},
+            # Valid 45-deg joint and 0.8mm single trace -> ignored
+            {"net": "5 V", "layer": "F.Cu", "x1": 10.0, "y1": 10.0, "x2": 14.0, "y2": 10.0, "width": 0.80},
+            {"net": "5 V", "layer": "F.Cu", "x1": 14.0, "y1": 10.0, "x2": 16.0, "y2": 12.0, "width": 0.80},
+            {"net": "CUSTOM_RAIL", "layer": "F.Cu", "x1": 20.0, "y1": 10.0, "x2": 24.0, "y2": 10.0, "width": 0.80},
+        ]
+        obs = check_overlapping_or_blob_traces(blob_segs)
+        obs_kinds = [o["kind"] for o in obs]
+        self.assertIn("oversized_outer_trace", obs_kinds)
+        self.assertIn("stacked_parallel_traces", obs_kinds)
+        self.assertEqual(len(obs), 2)
+
+        # VBAT net and Power_High netclass nets caught by check_power_polygons
+        pp = check_power_polygons(zones, blob_segs, high_power_nets={"CUSTOM_RAIL"})
+        self.assertEqual(pp["trace_only"], ["/PWR/VBAT_PROT", "5 V", "CUSTOM_RAIL"])
+
+    def test_metadata_classifier_copper_graph_and_uniform_findings(self) -> None:
+        from layout_checks import (
+            CopperGraph,
+            classify_board_nets,
+            collect_layout_findings,
+            find_padless_pour_items,
+            format_geometry_summary,
+        )
+
+        pro_json = json.dumps({
+            "net_settings": {
+                "classes": [
+                    {"name": "Default", "track_width": 0.2},
+                    {"name": "Motor_Bulk", "track_width": 0.9},
+                    {"name": "RF_Diff", "track_width": 0.18},
+                ],
+                "netclass_patterns": [
+                    {"pattern": "AUX_RAIL_*", "netclass": "Motor_Bulk"},
+                    {"pattern": "LINK_*", "netclass": "RF_Diff"},
+                ],
+            }
+        })
+        pcb_txt = _make_pcb(
+            footprints=(
+                '\t(footprint "Inductor_SMD:L_6060" (at 20 20 0) (property "Reference" "L1") (property "Value" "10uH")\n'
+                '\t\t(pad "1" smd rect (at -2 0) (size 2.0 2.0) (net "BUCK_NODE"))\n'
+                '\t\t(pad "2" smd rect (at 2 0) (size 2.0 2.0) (net "AUX_RAIL_1"))\n'
+                '\t)\n'
+            ),
+            segments=(
+                '\t(segment (start 10 10) (end 15 10) (width 0.3) (layer "F.Cu") (net "AUX_RAIL_1"))\n'
+                '\t(segment (start 10 12) (end 14 12) (width 0.18) (layer "F.Cu") (net "LINK_DATA"))\n'
+                '\t(segment (start 18 20) (end 22 20) (width 0.5) (layer "F.Cu") (net "BUCK_NODE"))\n'
+                '\t(segment (start 50 50) (end 53 50) (width 0.2) (layer "F.Cu") (net "GND"))\n'
+                '\t(via (at 50 50) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "GND"))\n'
+            ),
+            zones='\t(zone (net "GND") (layer "In1.Cu") (filled_polygon (layer "In1.Cu") (pts (xy 0 0) (xy 100 0) (xy 100 100) (xy 0 100))))\n',
+        )
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "meta.kicad_pcb"
+            p.with_suffix(".kicad_pro").write_text(pro_json, encoding="utf-8")
+            p.write_text(pcb_txt, encoding="utf-8")
+            lq = audit_layout_quality(p)
+            roles = classify_board_nets(lq["_geom"], p)
+            self.assertIn("AUX_RAIL_1", roles["high_power"])
+            self.assertIn("LINK_DATA", roles["high_speed"])
+            self.assertIn("BUCK_NODE", roles["switching"])
+            self.assertIn("AUX_RAIL_1", lq["power_polygons"]["trace_only"])
+            self.assertEqual(len(lq["netclass_widths"]), 1)
+            self.assertEqual(lq["netclass_widths"][0]["net"], "AUX_RAIL_1")
+            # Shared graph + include_items returns deletable geometry for prune-padless
+            items = find_padless_pour_items(p)
+            self.assertEqual(len(items), 1)
+            self.assertEqual(len(items[0]["raw_segments"]), 1)
+            self.assertEqual(len(items[0]["raw_vias"]), 1)
+            # Uniform schema & canonical summary string stay aligned
+            self.assertIsInstance(CopperGraph, type)
+            summary_str = format_geometry_summary(lq)
+            self.assertIn("Netclass=1", summary_str)
+            self.assertIn("PadlessStubs=1", summary_str)
+            checks_present = {f["check"] for f in collect_layout_findings(lq)}
+            self.assertIn("netclass_widths", checks_present)
+            self.assertIn("padless_pour_artifacts", checks_present)
+
+
+class TestDfmAndDfaChecks(unittest.TestCase):
+    def test_jlcpcb_dfm_limits(self) -> None:
+        segs = [{"width": 0.08}, {"width": 0.11}, {"width": 0.20}]
+        vias = [{"size": 0.40, "drill": 0.15}, {"size": 0.50, "drill": 0.30}]
+        txt = '(gr_text "X" (at 0 0) (layer "F.SilkS") (effects (font (size 0.5 0.5) (thickness 0.08))))'
+        res = check_jlcpcb_dfm(segs, vias, txt)
+        self.assertEqual(res["traces_below_0_10mm"], 1)
+        self.assertEqual(res["traces_below_0_127mm"], 1)
+        self.assertEqual(res["vias_drill_below_0_20mm"], 1)
+        self.assertEqual(res["vias_annular_below_0_15mm"], 2)
+        self.assertEqual(res["silk_below_jlcpcb_floor"], 1)
+
+    def test_tombstoning_esd_and_test_points(self) -> None:
+        pcb_txt = _make_pcb(
+            footprints=(
+                '(footprint "Resistor_SMD:R_0603_1608Metric" (at 10 10 0) (property "Reference" "R1")\n'
+                '  (pad "1" smd rect (at -0.8 0)) (pad "2" smd rect (at 0.8 0)))'
+            ),
+            segments=(
+                '(segment (start 9.2 10) (end 5 10) (width 0.8) (layer "F.Cu") (net "12V"))\n'
+                '(segment (start 10.8 10) (end 15 10) (width 0.2) (layer "F.Cu") (net "SIG"))'
+            ),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "tomb.kicad_pcb"
+            p.write_text(pcb_txt, encoding="utf-8")
+            risks = check_tombstoning_risk(p)
+            self.assertEqual(len(risks), 1)
+            self.assertEqual(risks[0]["ref"], "R1")
+
+        fps_ok = [
+            {"ref": "J6", "x": 10.0, "y": 10.0, "value": "USB", "fpid": "USB", "nets": {"1": "DP1"}},
+            {"ref": "U11", "x": 15.0, "y": 10.0, "value": "ESD122", "fpid": "DMX3", "nets": {}},
+            {"ref": "U2", "x": 30.0, "y": 10.0, "value": "STM32C542", "fpid": "LQFP48", "nets": {}},
+            {"ref": "TP1", "x": 5.0, "y": 5.0, "value": "TP", "fpid": "TP", "nets": {}},
+        ]
+        self.assertTrue(check_esd_placement(fps_ok)["ok"])
+        self.assertEqual(check_test_points(fps_ok)["count"], 1)
+
+    def test_keepout_decoupling_ep_paste_and_3d_models(self) -> None:
+        pcb_txt = (
+            '(kicad_pcb (version 20241229)\n'
+            '\t(gr_circle (center 10 10) (end 11.6 10) (layer "Edge.Cuts"))\n'
+            '\t(footprint "U:QFN" (at 20 20 0) (property "Reference" "U1")\n'
+            '\t\t(pad "9" smd rect (at 0 0) (size 3.0 3.0) (layers "F.Cu" "F.Paste" "F.Mask"))\n'
+            '\t)\n'
+            '\t(footprint "Connector_Molex:Molex_Micro-Fit" (at 40 40 0) (property "Reference" "J5")\n'
+            '\t\t(pad "" np_thru_hole circle (at 0 0) (size 3.0 3.0) (drill 3.0) (layers "*.Cu" "*.Mask"))\n'
+            '\t\t(model "J5.step")\n'
+            '\t)\n'
+            '\t(footprint "R:R0603" (at 30 30 0) (property "Reference" "R1"))\n'
+            ')\n'
+        )
+        mh = check_mounting_hole_keepout(pcb_txt, [
+            {"x1": 10.0, "y1": 11.0, "x2": 15.0, "y2": 11.0, "width": 0.25, "layer": "F.Cu", "net": "3.3 V"},
+            {"x1": 40.0, "y1": 41.0, "x2": 42.0, "y2": 41.0, "width": 0.5, "layer": "F.Cu", "net": "12 V"},
+        ], [], [])
+        self.assertEqual(len(mh), 1)
+        ep = check_exposed_pad_paste(pcb_txt)
+        self.assertEqual(ep, [{"ref": "U1", "size_mm": [3.0, 3.0]}])
+        fps = [
+            {"ref": "U1", "x": 10.0, "y": 10.0, "value": "IC", "fpid": "IC", "nets": {"1": "3.3 V"}},
+            {"ref": "C1", "x": 20.0, "y": 10.0, "value": "100nF", "fpid": "C", "nets": {"1": "3.3 V"}},
+        ]
+        dp = check_decoupling_proximity(fps)
+        self.assertEqual(dp[0]["ic"], "U1")
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "m.kicad_pcb"
+            p.write_text(pcb_txt, encoding="utf-8")
+            m3d = check_3d_models(p, pcb_txt)
+            self.assertEqual(m3d["missing"], ["R1", "U1"])
+        fps_bad = [
+            {"ref": "J6", "x": 10.0, "y": 10.0, "value": "USB", "fpid": "USB", "nets": {"1": "DP1"}},
+            {"ref": "U11", "x": 40.0, "y": 10.0, "value": "ESD122", "fpid": "DMX3", "nets": {}},
+            {"ref": "U2", "x": 20.0, "y": 10.0, "value": "STM32C542", "fpid": "LQFP48", "nets": {}},
+        ]
+        self.assertFalse(check_esd_placement(fps_bad)["ok"])
+        self.assertEqual(check_test_points(fps_bad)["count"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
