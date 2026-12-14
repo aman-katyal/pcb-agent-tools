@@ -1214,7 +1214,7 @@ def collect_layout_findings(lq: dict) -> list[dict]:
         out.append({"check": "acute_angles", "kind": "acute_angle", "severity": "warning", "net": a["net"], "layer": a["layer"], "x": a["x"], "y": a["y"], "message": f"Acute trace bend ({a['angle_deg']} deg)"})
     for r in lq.get("right_angles", []):
         widths = "/".join(f"{w:g}" for w in r.get("widths_mm", []))
-        out.append({"check": "right_angles", "kind": "right_angle", "severity": "info", "net": r["net"], "layer": r["layer"], "x": r["x"], "y": r["y"], "message": f"Right-angle bend ({r['angle_deg']} deg, widths {widths}mm)"})
+        out.append({"check": "right_angles", "kind": "right_angle", "severity": "warning", "net": r["net"], "layer": r["layer"], "x": r["x"], "y": r["y"], "message": f"Right-angle bend ({r['angle_deg']} deg, widths {widths}mm)"})
     for n in lq.get("non_octilinear", []):
         out.append({"check": "non_octilinear", "kind": "off_45", "severity": "warning", "net": n["net"], "layer": n["layer"], "x": n["x"], "y": n["y"], "message": f"Non-octilinear segment len={n['len_mm']}mm dev={n['dev_deg']} deg"})
     for v in lq.get("via_in_pad", []):
