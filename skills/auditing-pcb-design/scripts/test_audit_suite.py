@@ -738,6 +738,7 @@ class TestToolingAndBatchCli(unittest.TestCase):
             self.skipTest(".agents/pcb.py not present")
         spec = importlib.util.spec_from_file_location("pcb_wrapper", pcb_py_path)
         pcb_mod = importlib.util.module_from_spec(spec)
+        sys.modules["pcb_wrapper"] = pcb_mod
         spec.loader.exec_module(pcb_mod)
 
         self.assertEqual(pcb_mod.resolve_target("layout-check", ["float"]), [])
@@ -755,6 +756,8 @@ class TestToolingAndBatchCli(unittest.TestCase):
         self.assertEqual(rc, 0)
 
     def test_right_angles_severity_is_warning(self) -> None:
+        from layout_checks import collect_layout_findings
+
         findings = collect_layout_findings({
             "right_angles": [{"net": "3.3 V", "layer": "B.Cu", "x": 152.77, "y": 89.8, "angle_deg": 90.0, "widths_mm": [0.4]}]
         })
