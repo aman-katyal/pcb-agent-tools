@@ -33,8 +33,8 @@ Mutating verbs (`route`, `widen-nets`, `clean-dangling`, `add-zone`, `add-bcu-gn
 | **Schematics (`.kicad_sch`)** | `kicad-sch-api` (or surgical S-expr edits) | `kicad-sch-api` requires standard `[A-Z]+[0-9]+` refdes (no underscores). Never use `kiutils` (reformats 8,000+ lines). |
 | **Live PCB Placement / Cleanup** | `kipy` (`kicad-python`) via IPC API | Requires KiCad 10 GUI open with *Preferences → Plugins → Enable IPC API*. Use `begin_commit()` / `push_commit()` for `Ctrl+Z` Undo. |
 | **Incremental Routing** | `KiCadRoutingTools` (`py_router/route.py`) | Run with KiCad's bundled Python 3.11 (`C:\Program Files\KiCad\10.0\bin\python.exe`). Always pass `--fab-tier standard --escalation off --no-fix-drc-settings`. |
-| **Headless Zone & Stitching Ops** | `.agents/skills/editing-kicad-pcb/scripts/pcbnew_ops.py` & `refill_zones.py` | Uses KiCad 10 `pcbnew` (`add-zone`, `add-bcu-gnd-pour`, `add-gnd-stitch-vias`, `ZONE_FILLER`). Also wrapped in `kicad_ipc_helpers.py` with `--check-drc --reload`. |
-| **Verification** | `.agents/skills/auditing-pcb-design/scripts/audit_board.py` | Run `--mode full --peer <peer-dir> --out-dir docs --render` after edits (includes `layout_checks.py` and `dfm_checks.py`). |
+| **Headless Zone & Stitching Ops** | `pcb-agent-tools/skills/editing-kicad-pcb/scripts/pcbnew_ops.py` & `refill_zones.py` | `pcb-agent-tools/skills/` is the git source of truth (synced to `.agents/skills/` — do not read both trees for the same script). Uses KiCad 10 `pcbnew` (`add-zone`, `add-bcu-gnd-pour`, `add-gnd-stitch-vias`, `ZONE_FILLER`). Also wrapped in `kicad_ipc_helpers.py` with `--check-drc --reload`. |
+| **Verification** | `pcb-agent-tools/skills/auditing-pcb-design/scripts/audit_board.py` | Run `--mode full --peer <peer-dir> --out-dir docs --render` after edits (includes `layout_checks.py` and `dfm_checks.py`). |
 
 ## Hard-Won Guardrails
 
@@ -59,6 +59,8 @@ Mutating verbs (`route`, `widen-nets`, `clean-dangling`, `add-zone`, `add-bcu-gn
    - Never blindly widen every segment on a net through fine-pitch IC pins (`0.5–0.65 mm` pitch). Use `python .agents/pcb.py edit widen-nets --nets ... --width-mm 0.6 --safe-drc --apply` to auto-revert only colliding pad-entry segments.
    - Remove leftover stubs with `python .agents/pcb.py edit clean-dangling --apply` and verify copper compliance (USB skew, power widths, component distances, via-in-pad) with `python .agents/pcb.py edit layout-check`.
 7. **Token Efficiency, Subagent Isolation & Tool Promotion**:
+   - **Consolidate into `pcb.py edit batch`**: Every `pcb.py edit` / `kicad-cli` call takes 14s–60s (>10s sync cap), so consolidate independent `move-fp` / `edit-track` / `route` ops for a region into one `pcb.py edit batch` JSON instead of sequential micro-batches.
+   - **Verify flags & symbols before calling**: Check `--help` or `rg -n "^def "` before calling unfamiliar `pcb.py` flags or `layout_checks` functions instead of guessing.
    - **No render loops during routing/edits**: Batch placement, routing, and zone edits; verify with text-only `python .agents/pcb.py edit drc` and `layout-check` until zero errors, and render/inspect PNGs only at the end or major milestones.
    - **Isolate render inspection in a `flash` subagent**: Delegate top/bottom PNG reading to a `flash` subagent returning a short bullet list of visual issues so image tokens stay out of the main context.
    - **No ad-hoc inline script loops**: Use `pcb.py edit` subcommands (`inspect-fp`, `inspect-nets`, `swap-footprint`, `remove-component`, `add-silk`, `add-footprint`, `free-grid`, `drc`) instead of `@' ... '@` one-liners, and promote any newly repeated pattern into `.agents/pcb.py`.
@@ -67,5 +69,5 @@ Mutating verbs (`route`, `widen-nets`, `clean-dangling`, `add-zone`, `add-bcu-gn
 
 ## Reliability & Mutation Guardrails
 - **`ipc` vs. `saved` Consistency**: Never silently fall back to editing files on disk if `kipy` IPC drops mid-session; save or revert cleanly first.
-- **Bounded Batches + Live Readback**: Apply placement/routing edits in small `begin_commit()` / `push_commit()` batches and verify live coordinates/DRC (`kicad-cli pcb drc --schematic-parity`) before overwriting saved files.
+- **Bounded Batches + Live Readback**: Apply placement/routing edits in one batch per board region/phase (stopping to `/compact` around ~200k tokens) and verify live coordinates/DRC (`kicad-cli pcb drc --schematic-parity`) before overwriting saved files.
 - **DRC Ownership Attribution**: Distinguish `footprint`-owned intrinsic issues (e.g., `U11` `DMX3_TEX` pad spacing) from `board`-owned routing/silkscreen defects.

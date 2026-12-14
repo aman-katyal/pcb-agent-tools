@@ -704,5 +704,62 @@ class TestDfmAndDfaChecks(unittest.TestCase):
         self.assertEqual(check_test_points(fps_bad)["count"], 0)
 
 
+class TestToolingAndBatchCli(unittest.TestCase):
+    def test_batch_normalizes_string_and_tuple_ops(self) -> None:
+        ipc_dir = Path(__file__).resolve().parents[2] / "editing-kicad-pcb" / "scripts"
+        sys.path.insert(0, str(ipc_dir))
+        import kicad_ipc_helpers as kih
+
+        ops = kih._normalize_batch_ops([
+            {
+                "op": "edit-track",
+                "net": "3.3 V",
+                "width": 0.4,
+                "remove": ["B.Cu:1,2->3,4", [5, 6, 7, 8]],
+                "add": ["F.Cu:10,20->30,40", [1, 2, 3, 4, 0.5, "B.Cu"]],
+                "add_via": ["via:11,22", [33, 44]],
+                "remove_via": ["55,66"],
+            }
+        ])
+        self.assertEqual(ops[0]["remove"], [[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]])
+        self.assertEqual(ops[0]["add"], [[10.0, 20.0, 30.0, 40.0, 0.4, "F.Cu"], [1.0, 2.0, 3.0, 4.0, 0.5, "B.Cu"]])
+        self.assertEqual(ops[0]["add_via"], [[11.0, 22.0], [33.0, 44.0]])
+        self.assertEqual(ops[0]["remove_via"], [[55.0, 66.0]])
+        with self.assertRaises(ValueError):
+            kih._normalize_batch_ops([{"op": "edit-track", "net": "GND", "add": ["1,2->3,4"]}])
+
+    def test_pcb_resolve_target_and_nonfatal_post_edit_exit_zero(self) -> None:
+        import argparse
+        import importlib.util
+        from unittest import mock
+
+        pcb_py_path = Path(__file__).resolve().parents[4] / ".agents" / "pcb.py"
+        if not pcb_py_path.is_file():
+            self.skipTest(".agents/pcb.py not present")
+        spec = importlib.util.spec_from_file_location("pcb_wrapper", pcb_py_path)
+        pcb_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pcb_mod)
+
+        self.assertEqual(pcb_mod.resolve_target("layout-check", ["float"]), [])
+        self.assertEqual(pcb_mod.resolve_target("free-grid", ["float", "--w", "4"]), ["--w", "4"])
+        mv = pcb_mod.resolve_target("move-fp", ["R12", "--x", "10", "--y", "20"])
+        self.assertTrue(mv[0].endswith(".kicad_pcb") and mv[1] == "R12")
+        ld = pcb_mod.resolve_target("live-drc", ["float"])
+        self.assertTrue(Path(ld[0]).is_dir())
+
+        args = argparse.Namespace(verb="edit-track", rest=["float", "--net", "5 V", "--apply", "--no-verify"])
+        with mock.patch.object(pcb_mod, "build_check_run") as m_chk, mock.patch.object(pcb_mod.subprocess, "run") as m_run:
+            m_chk.return_value = mock.Mock(failed=False)
+            m_run.return_value = mock.Mock(returncode=0)
+            rc = pcb_mod.cmd_edit(args)
+        self.assertEqual(rc, 0)
+
+    def test_right_angles_severity_is_warning(self) -> None:
+        findings = collect_layout_findings({
+            "right_angles": [{"net": "3.3 V", "layer": "B.Cu", "x": 152.77, "y": 89.8, "angle_deg": 90.0, "widths_mm": [0.4]}]
+        })
+        self.assertEqual(findings[0]["severity"], "warning")
+
+
 if __name__ == "__main__":
     unittest.main()

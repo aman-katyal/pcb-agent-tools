@@ -1323,6 +1323,70 @@ for tr in b.GetTracks():
     _run_kicad_py(script)
 
 
+def _normalize_batch_ops(raw: object) -> list[dict]:
+    """Normalize batch JSON ops, accepting both list tuples and 'LAYER:x1,y1->x2,y2' strings."""
+    ops = raw["ops"] if isinstance(raw, dict) else raw
+    if not isinstance(ops, list):
+        raise ValueError("Batch JSON must be a list of op dicts or {'ops': [...]}")
+
+    def _parse_seg_str(s: str) -> tuple[str | None, float, float, float, float]:
+        lay: str | None = None
+        rest = s.strip()
+        if ":" in rest:
+            lay, rest = rest.split(":", 1)
+            lay = lay.strip()
+        if "->" not in rest:
+            raise ValueError(f"Expected 'x1,y1->x2,y2' segment string, got {s!r}")
+        p1, p2 = rest.split("->", 1)
+        x1, y1 = (float(v) for v in p1.split(","))
+        x2, y2 = (float(v) for v in p2.split(","))
+        return lay, x1, y1, x2, y2
+
+    def _parse_via(item: object) -> list[float]:
+        if isinstance(item, str):
+            s = item.strip().removeprefix("via:")
+            vx, vy = (float(v) for v in s.split(","))
+            return [vx, vy]
+        if isinstance(item, (list, tuple)) and len(item) == 2:
+            return [float(item[0]), float(item[1])]
+        raise ValueError(f"Expected [vx, vy] or 'via:vx,vy', got {item!r}")
+
+    normalized: list[dict] = []
+    for idx, op in enumerate(ops, 1):
+        if not isinstance(op, dict):
+            raise ValueError(f"Op {idx} must be a dict")
+        out = dict(op)
+        if out.get("op") == "edit-track":
+            default_w = float(out.get("width", 0.25))
+            norm_rem = []
+            for item in out.get("remove", []):
+                if isinstance(item, str):
+                    _, x1, y1, x2, y2 = _parse_seg_str(item)
+                    norm_rem.append([x1, y1, x2, y2])
+                elif isinstance(item, (list, tuple)) and len(item) == 4:
+                    norm_rem.append([float(v) for v in item])
+                else:
+                    raise ValueError(f"Op {idx} remove item must be [x1,y1,x2,y2] or string, got {item!r}")
+            out["remove"] = norm_rem
+
+            norm_add = []
+            for item in out.get("add", []):
+                if isinstance(item, str):
+                    lay, x1, y1, x2, y2 = _parse_seg_str(item)
+                    if not lay:
+                        raise ValueError(f"Op {idx} add string must specify 'LAYER:x1,y1->x2,y2', got {item!r}")
+                    norm_add.append([x1, y1, x2, y2, default_w, lay])
+                elif isinstance(item, (list, tuple)) and len(item) == 6:
+                    norm_add.append([float(item[0]), float(item[1]), float(item[2]), float(item[3]), float(item[4]), str(item[5])])
+                else:
+                    raise ValueError(f"Op {idx} add item must be [x1,y1,x2,y2,w,layer] or string, got {item!r}")
+            out["add"] = norm_add
+            out["add_via"] = [_parse_via(v) for v in out.get("add_via", [])]
+            out["remove_via"] = [_parse_via(v) for v in out.get("remove_via", [])]
+        normalized.append(out)
+    return normalized
+
+
 def cmd_batch(args: argparse.Namespace) -> None:
     """Execute a JSON list of move-fp / edit-track / edit-refdes / refill ops in one KiCad Python pass."""
     pcb = Path(args.pcb).resolve()
@@ -1332,9 +1396,10 @@ def cmd_batch(args: argparse.Namespace) -> None:
     if not ops_path.is_file():
         sys.exit(f"ERROR: Batch ops file not found: {ops_path}")
     raw = json.loads(ops_path.read_text(encoding="utf-8"))
-    ops = raw["ops"] if isinstance(raw, dict) else raw
-    if not isinstance(ops, list):
-        sys.exit("ERROR: Batch JSON must be a list of op dicts or {'ops': [...]}")
+    try:
+        ops = _normalize_batch_ops(raw)
+    except ValueError as exc:
+        sys.exit(f"ERROR: {exc}")
 
     script = f"""
 import math
@@ -1676,7 +1741,7 @@ def main() -> None:
     ins.add_argument("pcb", type=Path)
     ins.add_argument("--nets", nargs="*", default=[])
     ins.add_argument("--box", nargs=4, type=float, default=None, metavar=("X0", "Y0", "X1", "Y1"))
-    ins.add_argument("--layer", choices=["F.Cu", "B.Cu"], default=None)
+    ins.add_argument("--layer", choices=["F.Cu", "B.Cu", "In1.Cu", "In2.Cu"], default=None)
 
     rc = sub.add_parser("render-closeups", help="Render top/bottom 3D PNGs and crop quadrant closeups")
     rc.add_argument("pcb", type=Path)
