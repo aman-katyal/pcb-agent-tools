@@ -10,7 +10,7 @@ from collections import defaultdict
 from pathlib import Path
 
 try:
-    from shapely.geometry import LineString, MultiPoint, Polygon
+    from shapely.geometry import LineString, MultiPoint, Point, Polygon
     from shapely.ops import unary_union
     from shapely.validation import make_valid
     _HAS_SHAPELY = True
@@ -366,6 +366,49 @@ def check_power_polygons(zones: list[dict], segments: list[dict], high_power_net
         "with_outer_polygon": [n for n in pwr_nets if n in outer_poly_nets],
         "trace_only": [n for n in pwr_nets if n not in outer_poly_nets],
     }
+
+
+def check_power_pour_bridges(
+    zones: list[dict],
+    segments: list[dict],
+    high_power_nets: set[str] | None = None,
+    min_bridge_mm: float = 8.0,
+) -> list[dict]:
+    """Flag high-power nets with outer copper polygons that still rely on long trace bridges outside any same-net pour."""
+    if not _HAS_SHAPELY:
+        return []
+    unions = _outer_pour_unions(zones)
+    hi_pwr = {n for n in (high_power_nets or set()) if n and n.upper() != "GND"}
+    if not hi_pwr:
+        return []
+    hits: list[dict] = []
+    for net in sorted(hi_pwr):
+        net_layers = [lay for (zn, lay) in unions if zn == net]
+        if not net_layers:
+            continue
+        for lay in ("F.Cu", "B.Cu"):
+            poly = unions.get((net, lay))
+            outside = []
+            for s in segments:
+                if s["net"] != net or s["layer"] != lay:
+                    continue
+                mx, my = (s["x1"] + s["x2"]) / 2.0, (s["y1"] + s["y2"]) / 2.0
+                if poly is not None and poly.buffer(0.05).contains(Point(mx, my)):
+                    continue
+                outside.append(s)
+            if not outside:
+                continue
+            total_len = sum(math.hypot(s["x2"] - s["x1"], s["y2"] - s["y1"]) for s in outside)
+            if total_len >= min_bridge_mm:
+                hits.append({
+                    "net": net,
+                    "layer": lay,
+                    "x": round(outside[0]["x1"], 2),
+                    "y": round(outside[0]["y1"], 2),
+                    "len_mm": round(total_len, 2),
+                    "segments": len(outside),
+                })
+    return hits
 
 
 def check_teardrops(pcb_text: str) -> int:
@@ -1221,6 +1264,8 @@ def collect_layout_findings(lq: dict) -> list[dict]:
         out.append({"check": "via_in_pad", "kind": "via_in_pad", "severity": "warning", "net": v["net"], "layer": "", "x": v["x"], "y": v["y"], "message": f"Via on {v['ref']}.{v['pad']} dist={v['dist_mm']}mm"})
     for net in lq.get("power_polygons", {}).get("trace_only", []):
         out.append({"check": "power_polygons", "kind": "trace_only_power", "severity": "info", "net": net, "layer": "F.Cu/B.Cu", "x": None, "y": None, "message": "Power net has no outer copper polygon"})
+    for item in lq.get("power_pour_bridges", []):
+        out.append({"check": "power_pour_bridges", "kind": "power_pour_bridge", "severity": "warning", "net": item["net"], "layer": item["layer"], "x": item["x"], "y": item["y"], "message": f"{item['len_mm']}mm trace bridge outside outer pour ({item['segments']} segs)"})
     for item in lq.get("missing_return_vias", []):
         out.append({"check": "missing_return_vias", "kind": "missing_return_via", "severity": "warning", "net": item["net"], "layer": "F.Cu/B.Cu", "x": item["x"], "y": item["y"], "message": f"HS layer transition missing GND via (nearest {item['nearest_gnd_via_mm']}mm)"})
     for item in lq.get("signal_width_steps", []):
@@ -1274,6 +1319,7 @@ def audit_layout_quality(pcb_path: Path) -> dict:
         "diff_pairs": check_diff_pairs(geom["segments"], geom["vias"]),
         "via_in_pad": check_via_in_pad(geom["smd_pads"], geom["vias"]),
         "power_polygons": check_power_polygons(geom["zones"], geom["segments"], high_power_nets=roles["high_power"]),
+        "power_pour_bridges": check_power_pour_bridges(geom["zones"], geom["segments"], high_power_nets=roles["high_power"]),
         "teardrop_count": geom["teardrop_count"],
         "missing_return_vias": check_return_vias(geom["segments"], geom["vias"], high_speed_nets=roles["high_speed"]),
         "copper_balance": check_copper_balance(geom["zones"], geom["segments"], geom["outline_area_mm2"]),

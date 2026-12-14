@@ -763,6 +763,21 @@ class TestToolingAndBatchCli(unittest.TestCase):
         })
         self.assertEqual(findings[0]["severity"], "warning")
 
+    def test_check_power_pour_bridges_flags_outside_segments(self) -> None:
+        from layout_checks import check_power_pour_bridges, collect_layout_findings
+
+        zones = [{"net": "12 V", "layers": ["B.Cu"], "filled_polys": {"B.Cu": [[(0, 0), (10, 0), (10, 10), (0, 10)]]}}]
+        segs = [
+            {"net": "12 V", "layer": "B.Cu", "x1": 2.0, "y1": 2.0, "x2": 8.0, "y2": 2.0, "width": 0.8},
+            {"net": "12 V", "layer": "B.Cu", "x1": 10.0, "y1": 5.0, "x2": 22.0, "y2": 5.0, "width": 0.8},
+        ]
+        hits = check_power_pour_bridges(zones, segs, high_power_nets={"12 V"}, min_bridge_mm=8.0)
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["net"], "12 V")
+        self.assertAlmostEqual(hits[0]["len_mm"], 12.0, places=2)
+        findings = collect_layout_findings({"power_pour_bridges": hits})
+        self.assertEqual(findings[0]["kind"], "power_pour_bridge")
+
 
 if __name__ == "__main__":
     unittest.main()
