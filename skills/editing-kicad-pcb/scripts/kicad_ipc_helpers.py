@@ -925,6 +925,17 @@ def _match(sp, ep, x1, y1, x2, y2, tol=0.05):
     return fwd or rev
 
 removed = 0
+removed_vias = 0
+if {bool(args.clear)!r}:
+    for t in list(b.GetTracks()):
+        if t.GetNetname() == {args.net!r}:
+            if type(t).__name__ == "PCB_VIA":
+                b.Delete(t)
+                removed_vias += 1
+            elif type(t).__name__ == "PCB_TRACK":
+                b.Delete(t)
+                removed += 1
+
 for rx1, ry1, rx2, ry2 in {removes!r}:
     hits = [
         t for t in list(b.GetTracks())
@@ -936,7 +947,6 @@ for rx1, ry1, rx2, ry2 in {removes!r}:
         b.Delete(h)
         removed += 1
 
-removed_vias = 0
 for vx, vy in {remove_vias!r}:
     hits = [
         t for t in list(b.GetTracks())
@@ -1278,7 +1288,9 @@ def cmd_render_closeups(args: argparse.Namespace) -> None:
 
 
 def cmd_inspect_nets(args: argparse.Namespace) -> None:
-    """Headlessly dump tracks and vias on target nets, optionally filtered by bbox."""
+    """Headlessly dump tracks and vias on target nets (or all nets when --box is given)."""
+    if not args.nets and not args.box:
+        sys.exit("ERROR: Provide --nets and/or --box")
     pcb = Path(args.pcb).resolve()
     if not pcb.is_file():
         sys.exit(f"ERROR: PCB file not found: {pcb}")
@@ -1288,11 +1300,14 @@ import pcbnew
 b = pcbnew.LoadBoard({str(pcb)!r})
 nets = set({list(args.nets)!r})
 box = {args.box!r}
+layer = {args.layer!r}
 for tr in b.GetTracks():
     nn = tr.GetNetname()
     if nets and nn not in nets:
         continue
     if type(tr).__name__ == "PCB_TRACK":
+        if layer and tr.GetLayerName() != layer:
+            continue
         s, e = tr.GetStart(), tr.GetEnd()
         sx, sy, ex, ey = pcbnew.ToMM(s.x), pcbnew.ToMM(s.y), pcbnew.ToMM(e.x), pcbnew.ToMM(e.y)
         if box and not (max(sx, ex) >= box[0] and min(sx, ex) <= box[2] and max(sy, ey) >= box[1] and min(sy, ey) <= box[3]):
@@ -1306,6 +1321,128 @@ for tr in b.GetTracks():
         print(f"  VIA [{{nn}}] ({{vx:.2f}},{{vy:.2f}})")
 """
     _run_kicad_py(script)
+
+
+def cmd_batch(args: argparse.Namespace) -> None:
+    """Execute a JSON list of move-fp / edit-track / edit-refdes / refill ops in one KiCad Python pass."""
+    pcb = Path(args.pcb).resolve()
+    if not pcb.is_file():
+        sys.exit(f"ERROR: PCB file not found: {pcb}")
+    ops_path = Path(args.file).resolve()
+    if not ops_path.is_file():
+        sys.exit(f"ERROR: Batch ops file not found: {ops_path}")
+    raw = json.loads(ops_path.read_text(encoding="utf-8"))
+    ops = raw["ops"] if isinstance(raw, dict) else raw
+    if not isinstance(ops, list):
+        sys.exit("ERROR: Batch JSON must be a list of op dicts or {'ops': [...]}")
+
+    script = f"""
+import math
+import pcbnew
+
+pcb_path = {str(pcb)!r}
+ops = {ops!r}
+b = pcbnew.LoadBoard(pcb_path)
+layer_map = {{"F.Cu": pcbnew.F_Cu, "B.Cu": pcbnew.B_Cu, "In1.Cu": pcbnew.In1_Cu, "In2.Cu": pcbnew.In2_Cu}}
+
+def _match(sp, ep, x1, y1, x2, y2, tol=0.05):
+    sx, sy = pcbnew.ToMM(sp[0]), pcbnew.ToMM(sp[1])
+    ex, ey = pcbnew.ToMM(ep[0]), pcbnew.ToMM(ep[1])
+    fwd = math.hypot(sx - x1, sy - y1) <= tol and math.hypot(ex - x2, ey - y2) <= tol
+    rev = math.hypot(sx - x2, sy - y2) <= tol and math.hypot(ex - x1, ey - y1) <= tol
+    return fwd or rev
+
+did_refill = False
+for idx, op in enumerate(ops, 1):
+    kind = op.get("op")
+    if kind == "move-fp":
+        fp = b.FindFootprintByReference(op["ref"])
+        if fp is None:
+            raise SystemExit(f"ERROR [op {{idx}}]: Footprint {{op['ref']!r}} not found")
+        old_pads = [(pcbnew.ToMM(p.GetPosition().x), pcbnew.ToMM(p.GetPosition().y)) for p in fp.Pads()]
+        fp.SetPosition(pcbnew.VECTOR2I(pcbnew.FromMM(float(op["x"])), pcbnew.FromMM(float(op["y"]))))
+        if op.get("rot") is not None:
+            fp.SetOrientationDegrees(float(op["rot"]))
+        removed_stubs = 0
+        if op.get("clean_stubs"):
+            for tr in list(b.GetTracks()):
+                if type(tr).__name__ == "PCB_TRACK":
+                    sx, sy = pcbnew.ToMM(tr.GetStart().x), pcbnew.ToMM(tr.GetStart().y)
+                    ex, ey = pcbnew.ToMM(tr.GetEnd().x), pcbnew.ToMM(tr.GetEnd().y)
+                    if math.hypot(ex - sx, ey - sy) <= 3.5 and any(
+                        math.hypot(sx - px, sy - py) <= 0.05 or math.hypot(ex - px, ey - py) <= 0.05
+                        for px, py in old_pads
+                    ):
+                        b.Delete(tr)
+                        removed_stubs += 1
+        print(f"[batch {{idx}}] move-fp {{op['ref']}} -> ({{op['x']}}, {{op['y']}}) stubs_removed={{removed_stubs}}")
+    elif kind == "edit-track":
+        net_name = op["net"]
+        net_obj = b.FindNet(net_name)
+        if net_obj is None:
+            raise SystemExit(f"ERROR [op {{idx}}]: Net {{net_name!r}} not found")
+        removed = removed_vias = added = added_vias = 0
+        if op.get("clear"):
+            for t in list(b.GetTracks()):
+                if t.GetNetname() == net_name:
+                    if type(t).__name__ == "PCB_VIA":
+                        b.Delete(t); removed_vias += 1
+                    elif type(t).__name__ == "PCB_TRACK":
+                        b.Delete(t); removed += 1
+        for rx1, ry1, rx2, ry2 in op.get("remove", []):
+            hits = [t for t in list(b.GetTracks()) if type(t).__name__ == "PCB_TRACK" and t.GetNetname() == net_name and _match(t.GetStart(), t.GetEnd(), rx1, ry1, rx2, ry2)]
+            if not hits:
+                raise SystemExit(f"ERROR [op {{idx}}]: Segment ({{rx1}},{{ry1}})->({{rx2}},{{ry2}}) not found on {{net_name!r}}")
+            for h in hits:
+                b.Delete(h); removed += 1
+        for vx, vy in op.get("remove_via", []):
+            hits = [t for t in list(b.GetTracks()) if type(t).__name__ == "PCB_VIA" and t.GetNetname() == net_name and math.hypot(pcbnew.ToMM(t.GetPosition().x) - vx, pcbnew.ToMM(t.GetPosition().y) - vy) <= 0.05]
+            if not hits:
+                raise SystemExit(f"ERROR [op {{idx}}]: Via ({{vx}},{{vy}}) not found on {{net_name!r}}")
+            for h in hits:
+                b.Delete(h); removed_vias += 1
+        for ax1, ay1, ax2, ay2, width_mm, lay in op.get("add", []):
+            seg = pcbnew.PCB_TRACK(b)
+            seg.SetNet(net_obj); seg.SetLayer(layer_map[lay]); seg.SetWidth(pcbnew.FromMM(float(width_mm)))
+            seg.SetStart(pcbnew.VECTOR2I(pcbnew.FromMM(float(ax1)), pcbnew.FromMM(float(ay1))))
+            seg.SetEnd(pcbnew.VECTOR2I(pcbnew.FromMM(float(ax2)), pcbnew.FromMM(float(ay2))))
+            b.Add(seg); added += 1
+        for vx, vy in op.get("add_via", []):
+            via = pcbnew.PCB_VIA(b)
+            via.SetNet(net_obj); via.SetViaType(pcbnew.VIATYPE_THROUGH)
+            via.SetPosition(pcbnew.VECTOR2I(pcbnew.FromMM(float(vx)), pcbnew.FromMM(float(vy))))
+            via.SetWidth(pcbnew.F_Cu, pcbnew.FromMM(0.6)); via.SetDrill(pcbnew.FromMM(0.3))
+            b.Add(via); added_vias += 1
+        print(f"[batch {{idx}}] edit-track {{net_name}}: -{{removed}}s/-{{removed_vias}}v +{{added}}s/+{{added_vias}}v")
+    elif kind == "edit-refdes":
+        fp = b.FindFootprintByReference(op["ref"])
+        if fp is None:
+            raise SystemExit(f"ERROR [op {{idx}}]: Footprint {{op['ref']!r}} not found")
+        ref_txt = fp.Reference()
+        pos = ref_txt.GetPosition()
+        nx = float(op["x"]) if "x" in op else pcbnew.ToMM(pos.x) + float(op.get("dx", 0.0))
+        ny = float(op["y"]) if "y" in op else pcbnew.ToMM(pos.y) + float(op.get("dy", 0.0))
+        ref_txt.SetPosition(pcbnew.VECTOR2I(pcbnew.FromMM(nx), pcbnew.FromMM(ny)))
+        if op.get("rot") is not None:
+            ref_txt.SetTextAngleDegrees(float(op["rot"]))
+        print(f"[batch {{idx}}] edit-refdes {{op['ref']}} -> ({{nx:.2f}}, {{ny:.2f}})")
+    elif kind == "refill":
+        pcbnew.ZONE_FILLER(b).Fill(b.Zones())
+        did_refill = True
+        print(f"[batch {{idx}}] refilled {{len(b.Zones())}} zone(s)")
+    else:
+        raise SystemExit(f"ERROR [op {{idx}}]: Unknown batch op {{kind!r}}")
+
+if {bool(args.refill)!r} and not did_refill:
+    pcbnew.ZONE_FILLER(b).Fill(b.Zones())
+    print(f"[batch] refilled {{len(b.Zones())}} zone(s)")
+
+b.Save(pcb_path)
+print(f"[batch] Saved -> {{pcb_path}}")
+"""
+    _run_kicad_py(script)
+    if args.drc:
+        cmd_drc(argparse.Namespace(pcb=pcb, json_out=None, schematic_parity=False, max_items=10, fail_on_error=False))
 
 
 def main() -> None:
@@ -1510,6 +1647,7 @@ def main() -> None:
     et = sub.add_parser("edit-track", help="Headlessly remove/add straight segments and vias on a net (e.g. chamfer 90-deg bends)")
     et.add_argument("pcb", type=Path)
     et.add_argument("--net", required=True)
+    et.add_argument("--clear", action="store_true", help="Remove all existing tracks and vias on --net before adding")
     et.add_argument("--remove", nargs=4, action="append", default=[], metavar=("X1", "Y1", "X2", "Y2"))
     et.add_argument("--remove-via", nargs=2, action="append", default=[], metavar=("X", "Y"))
     et.add_argument("--add", nargs=6, action="append", default=[], metavar=("X1", "Y1", "X2", "Y2", "WIDTH", "LAYER"))
@@ -1534,10 +1672,11 @@ def main() -> None:
     ifp.add_argument("--box", nargs=4, type=float, default=None, metavar=("X0", "Y0", "X1", "Y1"))
     ifp.add_argument("--layer", choices=["F.Cu", "B.Cu"], default=None)
 
-    ins = sub.add_parser("inspect-nets", help="Headlessly dump tracks and vias on target nets")
+    ins = sub.add_parser("inspect-nets", help="Headlessly dump tracks and vias on target nets or in a --box")
     ins.add_argument("pcb", type=Path)
-    ins.add_argument("--nets", nargs="+", required=True)
+    ins.add_argument("--nets", nargs="*", default=[])
     ins.add_argument("--box", nargs=4, type=float, default=None, metavar=("X0", "Y0", "X1", "Y1"))
+    ins.add_argument("--layer", choices=["F.Cu", "B.Cu"], default=None)
 
     rc = sub.add_parser("render-closeups", help="Render top/bottom 3D PNGs and crop quadrant closeups")
     rc.add_argument("pcb", type=Path)
@@ -1547,6 +1686,12 @@ def main() -> None:
 
     st = sub.add_parser("simplify-traces", help="Merge consecutive collinear same-width degree-2 track segments")
     st.add_argument("pcb", type=Path)
+
+    bt = sub.add_parser("batch", help="Run a JSON list of move-fp/edit-track/edit-refdes/refill ops in one KiCad pass")
+    bt.add_argument("pcb", type=Path)
+    bt.add_argument("--file", type=Path, required=True, help="JSON file containing ops list or {'ops': [...]}")
+    bt.add_argument("--refill", action="store_true", help="Refill zones after applying ops")
+    bt.add_argument("--drc", action="store_true", help="Run kicad-cli DRC after saving")
 
     args = parser.parse_args()
     {
@@ -1578,6 +1723,7 @@ def main() -> None:
         "inspect-nets": cmd_inspect_nets,
         "render-closeups": cmd_render_closeups,
         "simplify-traces": cmd_simplify_traces,
+        "batch": cmd_batch,
     }[args.cmd](args)
 
 
