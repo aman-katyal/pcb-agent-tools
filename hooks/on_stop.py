@@ -65,15 +65,16 @@ def main() -> int:
         prompted = _load_json(CAPTURE_FILE, [])
         if not isinstance(prompted, list):
             prompted = []
-        memory_touched = (
-            "docs/ground-truth-facts.md" in edited_files
-            or "docs/lessons.md" in edited_files
+        non_scratch = [f for f in edited_files if not f.startswith(("scratch/", "tmp/"))]
+        memory_touched = any(
+            p in non_scratch
+            for p in ("docs/ground-truth-facts.md", "docs/lessons.md", "docs/decisions.md", "docs/procurement.md")
         )
         needs_capture = (
             not continuation_active
             and conv_id not in prompted
             and not memory_touched
-            and len(edited_files) >= 2
+            and len(non_scratch) >= 2
         )
         if needs_capture:
             STATE_DIR.mkdir(parents=True, exist_ok=True)
@@ -114,7 +115,8 @@ def main() -> int:
                 EDITS_FILE.write_text(json.dumps(edits, indent=2), encoding="utf-8")
 
         print("{}")
-    except Exception:
+    except Exception as exc:
+        print(f"[on_stop] warning: {exc}", file=sys.stderr)
         print("{}")
     return 0
 

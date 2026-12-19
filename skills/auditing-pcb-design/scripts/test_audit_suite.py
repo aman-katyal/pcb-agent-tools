@@ -703,6 +703,18 @@ class TestDfmAndDfaChecks(unittest.TestCase):
         self.assertFalse(check_esd_placement(fps_bad)["ok"])
         self.assertEqual(check_test_points(fps_bad)["count"], 0)
 
+        from dfm_checks import check_crystal_proximity, check_mlcc_edge_clearance
+
+        edge_txt = '\t(gr_rect (start 0 0) (end 50 50) (layer "Edge.Cuts"))\n'
+        edge_fps = [
+            {"ref": "C10", "x": 0.8, "y": 25.0, "nets": {}},
+            {"ref": "C11", "x": 5.0, "y": 25.0, "nets": {}},
+            {"ref": "U1", "x": 10.0, "y": 10.0, "nets": {"1": "OSC_IN"}},
+            {"ref": "Y1", "x": 25.0, "y": 10.0, "nets": {"1": "OSC_IN", "2": "GND"}},
+        ]
+        self.assertEqual([c["ref"] for c in check_mlcc_edge_clearance(edge_txt, edge_fps)], ["C10"])
+        self.assertEqual(check_crystal_proximity(edge_fps)[0]["crystal"], "Y1")
+
 
 class TestToolingAndBatchCli(unittest.TestCase):
     def test_batch_normalizes_string_and_tuple_ops(self) -> None:
@@ -741,8 +753,9 @@ class TestToolingAndBatchCli(unittest.TestCase):
         sys.modules["pcb_wrapper"] = pcb_mod
         spec.loader.exec_module(pcb_mod)
 
-        self.assertEqual(pcb_mod.resolve_target("layout-check", ["float"]), [])
-        self.assertEqual(pcb_mod.resolve_target("free-grid", ["float", "--w", "4"]), ["--w", "4"])
+        with self.assertRaises(SystemExit):
+            pcb_mod.resolve_target("layout-check", ["float"])
+        self.assertEqual(pcb_mod.resolve_target("free-grid", ["--w", "4"]), ["--w", "4"])
         mv = pcb_mod.resolve_target("move-fp", ["R12", "--x", "10", "--y", "20"])
         self.assertTrue(mv[0].endswith(".kicad_pcb") and mv[1] == "R12")
         ld = pcb_mod.resolve_target("live-drc", ["float"])
@@ -777,6 +790,129 @@ class TestToolingAndBatchCli(unittest.TestCase):
         self.assertAlmostEqual(hits[0]["len_mm"], 12.0, places=2)
         findings = collect_layout_findings({"power_pour_bridges": hits})
         self.assertEqual(findings[0]["kind"], "power_pour_bridge")
+
+    def test_check_fcu_gnd_pour_flags_large_fcu_gnd_with_inner_planes(self) -> None:
+        from layout_checks import check_fcu_gnd_pour, collect_layout_findings
+
+        zones_4l = [
+            {"net": "GND", "layers": ["In1.Cu"], "filled_area_mm2": {"In1.Cu": 900.0}},
+            {"net": "GND", "layers": ["F.Cu"], "filled_area_mm2": {"F.Cu": 450.0}},
+        ]
+        hits = check_fcu_gnd_pour(zones_4l, outline_area_mm2=1000.0)
+        self.assertEqual(len(hits), 1)
+        self.assertAlmostEqual(hits[0]["area_pct"], 45.0, places=1)
+        findings = collect_layout_findings({"fcu_gnd_pour": hits})
+        self.assertEqual(findings[0]["kind"], "fcu_gnd_pour")
+        self.assertEqual(findings[0]["severity"], "note")
+
+        zones_2l = [{"net": "GND", "layers": ["F.Cu"], "filled_area_mm2": {"F.Cu": 450.0}}]
+        self.assertEqual(check_fcu_gnd_pour(zones_2l, outline_area_mm2=1000.0), [])
+
+    def test_bcu_signal_share_non_orthogonal_passives_and_ep_vias(self) -> None:
+        from dfm_checks import check_ep_thermal_vias
+        from layout_checks import check_bcu_signal_share, check_non_orthogonal_passives
+
+        segs = [
+            {"net": "SIG1", "layer": "F.Cu", "x1": 0.0, "y1": 0.0, "x2": 30.0, "y2": 0.0, "width": 0.2},
+            {"net": "SIG2", "layer": "B.Cu", "x1": 0.0, "y1": 0.0, "x2": 30.0, "y2": 0.0, "width": 0.2},
+        ]
+        self.assertEqual(check_bcu_signal_share(segs)[0]["bcu_pct"], 50.0)
+
+        pcb_txt = """
+        (footprint "Resistor_SMD:R_0603" (at 10 10 45)
+          (property "Reference" "R1")
+        )
+        (footprint "QFN-24" (at 20 20 0)
+          (property "Reference" "U2")
+          (pad "25" smd rect (at 0 0) (size 3.0 3.0) (layers "F.Cu") (net 1 "GND"))
+        )
+        """
+        self.assertEqual([h["ref"] for h in check_non_orthogonal_passives(pcb_txt)], ["R1"])
+        self.assertEqual(check_ep_thermal_vias(pcb_txt, [{"x": 20.0, "y": 20.0, "net": "GND"}])[0]["ref"], "U2")
+        self.assertEqual(check_ep_thermal_vias(pcb_txt, [{"x": 19.5, "y": 20.0, "net": "GND"}, {"x": 20.5, "y": 20.0, "net": "GND"}]), [])
+        pcb_pth = pcb_txt.replace(
+            '(pad "25" smd rect (at 0 0) (size 3.0 3.0) (layers "F.Cu") (net 1 "GND"))',
+            '(pad "25" smd rect (at 0 0) (size 3.0 3.0) (layers "F.Cu") (net 1 "GND"))\n'
+            '          (pad "25" thru_hole circle (at -0.5 0) (size 0.6 0.6) (drill 0.3) (layers "*.Cu") (net 1 "GND"))\n'
+            '          (pad "25" thru_hole circle (at 0.5 0) (size 0.6 0.6) (drill 0.3) (layers "*.Cu") (net 1 "GND"))',
+        )
+        self.assertEqual(check_ep_thermal_vias(pcb_pth, []), [])
+
+    def test_audit_board_helpers_tp_count_and_suffix(self) -> None:
+        from audit_board import _tp_count, default_report_names
+
+        self.assertEqual(_tp_count({"test_points": {"count": 7, "refs": ["TP1", "TP2"]}}), 7)
+        self.assertEqual(_tp_count({"test_points": ["TP1", "TP2", "TP3"]}), 3)
+        erc, _drc, _bom = default_report_names(Path("X-19-Float-Battery-Charging-Board"), Path("docs"), None)
+        self.assertEqual(erc.name, "erc-charger-report.json")
+
+    def test_detect_gerber_layers_and_jlcfootprint_cross_check(self) -> None:
+        from export_jlcpcb import detect_gerber_layers, verify_cpl_with_jlcfootprint
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pcb_2l = root / "two.kicad_pcb"
+            pcb_2l.write_text(
+                '(kicad_pcb (version 20241229)\n\t(layers\n\t\t(0 "F.Cu" signal)\n\t\t(31 "B.Cu" signal)\n\t)\n)\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(detect_gerber_layers(pcb_2l), "Edge.Cuts,F.Cu,B.Cu,F.Mask,B.Mask,F.SilkS,B.SilkS,F.Paste")
+
+            pcb_4l = root / "four.kicad_pcb"
+            pcb_4l.write_text(
+                '(kicad_pcb (version 20241229)\n\t(layers\n\t\t(0 "F.Cu" signal)\n\t\t(1 "In1.Cu" power)\n\t\t(2 "In2.Cu" power)\n\t\t(31 "B.Cu" signal)\n\t)\n'
+                '\t(footprint "R_0603" (at 10 10 0) (layer "B.Cu") (property "Reference" "R1")\n'
+                '\t\t(pad "1" smd rect (at -0.8 0) (size 0.9 0.9) (layers "B.Cu" "B.Mask" "B.Paste"))\n'
+                '\t)\n)\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                detect_gerber_layers(pcb_4l),
+                "Edge.Cuts,F.Cu,In1.Cu,In2.Cu,B.Cu,F.Mask,B.Mask,F.SilkS,B.SilkS,F.Paste,B.Paste",
+            )
+            cpl = root / "CPL.csv"
+            cpl.write_text("Designator,Mid X,Mid Y,Layer,Rotation\nR1,10.0mm,10.0mm,Bottom,0.0\n", encoding="utf-8")
+            jlc = verify_cpl_with_jlcfootprint(pcb_4l, cpl)
+            self.assertEqual(jlc, {"checked": 0, "skipped_no_data": 0, "mismatches": []})
+
+    def test_check_3d_models_env_var_and_unverified(self) -> None:
+        import os
+        from unittest import mock
+
+        pcb_txt = (
+            '(kicad_pcb (version 20241229)\n'
+            '\t(footprint "R:R0603" (at 10 10 0) (property "Reference" "R1")\n'
+            '\t\t(model "${KICAD10_3DMODEL_DIR}/R_0603.step")\n'
+            '\t)\n)\n'
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pcb = root / "b.kicad_pcb"
+            pcb.write_text(pcb_txt, encoding="utf-8")
+            m3d_dir = root / "3d"
+            m3d_dir.mkdir()
+            (m3d_dir / "R_0603.step").write_text("ISO-10303-21;", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"KICAD10_3DMODEL_DIR": str(m3d_dir)}):
+                res_ok = check_3d_models(pcb, pcb_txt)
+            self.assertEqual(res_ok["ok"], 1)
+            self.assertEqual(res_ok["unverified"], 0)
+            with mock.patch("dfm_checks.find_kicad_3dmodel_dirs", return_value={}):
+                res_unv = check_3d_models(pcb, pcb_txt)
+            self.assertEqual(res_unv["ok"], 0)
+            self.assertEqual(res_unv["unverified"], 1)
+            scaled_txt = (
+                '(kicad_pcb (version 20241229)\n'
+                '\t(footprint "C:Sock" (at 10 10 0) (property "Reference" "U1")\n'
+                '\t\t(model "${KICAD10_3DMODEL_DIR}/R_0603.step"\n'
+                '\t\t\t(offset (xyz 0 0 0))\n'
+                '\t\t\t(scale (xyz 1 1 0.538))\n'
+                '\t\t\t(rotate (xyz 0 0 0))\n'
+                '\t\t)\n'
+                '\t)\n)\n'
+            )
+            with mock.patch.dict(os.environ, {"KICAD10_3DMODEL_DIR": str(m3d_dir)}):
+                res_sc = check_3d_models(pcb, scaled_txt)
+            self.assertEqual(res_sc["scaled"], [{"ref": "U1", "model": "${KICAD10_3DMODEL_DIR}/R_0603.step", "scale": [1.0, 1.0, 0.538]}])
 
 
 if __name__ == "__main__":

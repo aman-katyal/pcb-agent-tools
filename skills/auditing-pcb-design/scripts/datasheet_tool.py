@@ -208,7 +208,38 @@ def fetch(
     return target
 
 
-def extract_with_pypdf(path: Path) -> str | None:
+def extract_with_pymupdf(path: Path, pages: set[int] | None = None) -> str | None:
+    try:
+        import fitz  # type: ignore
+    except ImportError:
+        return None
+    doc = fitz.open(str(path))
+    out = []
+    for index in range(len(doc)):
+        page_num = index + 1
+        if pages is not None and page_num not in pages:
+            continue
+        out.append(f"\n\n--- Page {page_num} ---\n{doc[index].get_text('text')}")
+    return "".join(out).strip()
+
+
+def parse_page_spec(spec: str | None) -> set[int] | None:
+    if not spec:
+        return None
+    pages: set[int] = set()
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            lo, hi = part.split("-", 1)
+            pages.update(range(int(lo), int(hi) + 1))
+        else:
+            pages.add(int(part))
+    return pages
+
+
+def extract_with_pypdf(path: Path, pages: set[int] | None = None) -> str | None:
     try:
         from pypdf import PdfReader  # type: ignore
     except ImportError:
@@ -218,11 +249,13 @@ def extract_with_pypdf(path: Path) -> str | None:
             return None
 
     reader = PdfReader(str(path))
-    pages = []
+    out = []
     for index, page in enumerate(reader.pages, start=1):
+        if pages is not None and index not in pages:
+            continue
         text = page.extract_text() or ""
-        pages.append(f"\n\n--- Page {index} ---\n{text}")
-    return "".join(pages).strip()
+        out.append(f"\n\n--- Page {index} ---\n{text}")
+    return "".join(out).strip()
 
 
 def extract_with_pdftotext(path: Path) -> str | None:
@@ -237,7 +270,7 @@ def extract_with_pdftotext(path: Path) -> str | None:
     return result.stdout.strip()
 
 
-def extract_text(path: Path) -> str:
+def extract_text(path: Path, pages: set[int] | None = None) -> str:
     suffix = path.suffix.lower()
     data = path.read_bytes()
     if suffix in {".html", ".htm"} or looks_like_html(data):
@@ -247,14 +280,15 @@ def extract_text(path: Path) -> str:
     if suffix != ".pdf":
         raise ValueError(f"Unsupported datasheet format: {path.suffix}")
 
-    text = extract_with_pypdf(path)
-    if text:
-        return text
+    for fn in (lambda p: extract_with_pymupdf(p, pages), lambda p: extract_with_pypdf(p, pages)):
+        text = fn(path)
+        if text is not None:
+            return text
     text = extract_with_pdftotext(path)
     if text:
         return text
     raise RuntimeError(
-        "No PDF text extractor available. Install pypdf/PyPDF2 or pdftotext, "
+        "No PDF text extractor available. Install pymupdf (fitz), pypdf/PyPDF2, or pdftotext, "
         "or provide extracted datasheet text."
     )
 
@@ -299,7 +333,21 @@ def command_fetch(args: argparse.Namespace) -> None:
 
 
 def command_extract(args: argparse.Namespace) -> None:
-    text = extract_text(args.path)
+    pages = parse_page_spec(args.pages)
+    text = extract_text(args.path, pages=pages)
+    if args.grep:
+        pat = re.compile(args.grep, re.IGNORECASE)
+        lines = text.splitlines()
+        hits = []
+        cur_page = "?"
+        for i, line in enumerate(lines):
+            if line.startswith("--- Page ") and line.endswith(" ---"):
+                cur_page = line.strip("- ")
+            if pat.search(line):
+                lo = max(0, i - args.context)
+                hi = min(len(lines), i + args.context + 1)
+                hits.append(f"[{cur_page} L{i+1}]\n" + "\n".join(lines[lo:hi]))
+        text = "\n\n".join(hits)
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(text, encoding="utf-8")
@@ -382,6 +430,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     extract_parser = subparsers.add_parser("extract", help="Extract text from a cached datasheet")
     extract_parser.add_argument("path", type=Path)
+    extract_parser.add_argument("--pages", default=None, help="1-based page list/range, e.g. '1,48-52'")
+    extract_parser.add_argument("--grep", default=None, help="Case-insensitive regex to filter extracted lines")
+    extract_parser.add_argument("--context", type=int, default=2, help="Lines of context around --grep hits")
     extract_parser.add_argument("--out", type=Path)
     extract_parser.set_defaults(func=command_extract)
 

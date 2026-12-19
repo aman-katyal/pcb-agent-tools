@@ -13,14 +13,23 @@ Typical use (run with C:/Program Files/KiCad/10.0/bin/python.exe):
     r.route("/stm32/NET", end, (1,), [((x, y), (0, 1))])
     r.check()          # raises RuntimeError on any violation
 """
+import argparse
 import heapq
 import math
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
 
-import pcbnew
+try:
+    import pcbnew
+except ImportError:
+    pcbnew = None  # type: ignore[assignment]
 
 SQ2 = math.sqrt(2.0)
 DIRS = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)]
-LAYERS = [pcbnew.F_Cu, pcbnew.B_Cu]
+LAYERS = [pcbnew.F_Cu, pcbnew.B_Cu] if pcbnew is not None else [0, 31]
 
 
 def _mm(v):
@@ -46,7 +55,7 @@ def _seg_dist(px, py, x1, y1, x2, y2):
 
 class GridRouter:
     def __init__(self, board, bbox, grid=0.2, clr=0.22, via_d=0.6, via_drill=0.3,
-                 via_penalty=25.0, turn45=2.5, turn90=6.0, edge_margin=1.0):
+                 via_penalty=25.0, turn45=2.5, turn90=6.0, edge_margin=1.0, bcu_penalty=0.15):
         self.b = board
         self.x0, self.y0, self.x1, self.y1 = bbox
         self.g = grid
@@ -54,6 +63,7 @@ class GridRouter:
         self.via_d, self.via_drill = via_d, via_drill
         self.via_penalty, self.turn45, self.turn90 = via_penalty, turn45, turn90
         self.edge_margin = edge_margin
+        self.bcu_penalty = bcu_penalty
         self.nx = int(round((self.x1 - self.x0) / grid)) + 1
         self.ny = int(round((self.y1 - self.y0) / grid)) + 1
         self.segs = []   # (net, layer_idx, (x1,y1), (x2,y2), width)
@@ -298,7 +308,7 @@ class GridRouter:
                     if dx and dy and (blk[li][gx + dx][gy] or blk[li][gx][gy + dy]):
                         continue
                     nxt = (li, nx_, ny_, di)
-                    ng = g + (SQ2 if dx and dy else 1.0) + tpen
+                    ng = g + (SQ2 if dx and dy else 1.0) + tpen + (self.bcu_penalty if li == 1 else 0.0)
                     if ng < dist.get(nxt, 1e18):
                         dist[nxt] = ng
                         prev[nxt] = cur
@@ -446,7 +456,7 @@ class GridRouter:
                         v = (q[0] - p[0], q[1] - p[1])
                         if math.hypot(*v) > 0.02:
                             blockers.setdefault(node, []).append(v)
-        path = self._astar(blk, vblk, starts, goal_nodes, pdir0, blockers, forbid_90=(width >= 0.50))
+        path = self._astar(blk, vblk, starts, goal_nodes, pdir0, blockers, forbid_90=True)
         if not path:
             raise RuntimeError(f"A* failed: {net_name} from {start_xy}")
         end_xy = exact[path[-1]]
@@ -574,3 +584,81 @@ class GridRouter:
     @staticmethod
     def _key(p):
         return (round(p[0] * 1e4), round(p[1] * 1e4))
+
+
+def _find_kicad_python() -> str | None:
+    local_app = Path(os.environ["LOCALAPPDATA"]) if os.environ.get("LOCALAPPDATA") else None
+    candidates = [Path(r"C:\Program Files\KiCad\10.0\bin\python.exe")]
+    if local_app is not None:
+        candidates.append(local_app / "Programs" / "KiCad" / "10.0" / "bin" / "python.exe")
+    for cand in candidates:
+        if cand.exists():
+            return str(cand)
+    found = shutil.which("kicad-cli")
+    if found:
+        py = Path(found).resolve().parent / "python.exe"
+        if py.exists():
+            return str(py)
+    return None
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Octilinear 45-deg A* point-to-point router (KiCad 10 pcbnew)")
+    ap.add_argument("pcb", type=Path, help="Input .kicad_pcb file")
+    ap.add_argument("--net", required=True, help="Exact KiCad net name")
+    ap.add_argument("--from", dest="src", nargs=2, type=float, required=True, metavar=("X", "Y"))
+    ap.add_argument("--to", dest="dst", nargs=2, type=float, required=True, metavar=("X", "Y"))
+    ap.add_argument("--start-layers", nargs="+", choices=["F.Cu", "B.Cu"], default=["F.Cu"])
+    ap.add_argument("--goal-layers", nargs="+", choices=["F.Cu", "B.Cu"], default=["F.Cu", "B.Cu"])
+    ap.add_argument("--bbox", nargs=4, type=float, default=None, metavar=("X0", "Y0", "X1", "Y1"))
+    ap.add_argument("--margin", type=float, default=8.0, help="Auto-bbox padding around endpoints in mm (default: 8.0)")
+    ap.add_argument("--grid", type=float, default=0.2, help="Grid step in mm (default: 0.2)")
+    ap.add_argument("--width", type=float, default=None, help="Track width in mm (default: netclass / existing net)")
+    ap.add_argument("--bcu-penalty", type=float, default=0.15, help="Per-step B.Cu cost penalty (default: 0.15)")
+    ap.add_argument("--out", type=Path, default=None, help="Optional output .kicad_pcb (default: overwrite input)")
+    args = ap.parse_args(argv)
+
+    if pcbnew is None:
+        kicad_py = _find_kicad_python()
+        if kicad_py is None:
+            sys.exit("ERROR: KiCad bundled python.exe (with pcbnew) not found.")
+        res = subprocess.run([kicad_py, __file__, *(argv if argv is not None else sys.argv[1:])])
+        return res.returncode
+
+    pcb_path = args.pcb.resolve()
+    if not pcb_path.is_file():
+        sys.exit(f"ERROR: PCB file not found: {pcb_path}")
+    board = pcbnew.LoadBoard(str(pcb_path))
+    if board.FindNet(args.net) is None:
+        sys.exit(f"ERROR: Net {args.net!r} not found in {pcb_path.name}")
+
+    if args.bbox is not None:
+        bbox = tuple(float(v) for v in args.bbox)
+    else:
+        be = board.GetBoardEdgesBoundingBox()
+        bx0, by0 = be.GetLeft() / 1e6 + 0.5, be.GetTop() / 1e6 + 0.5
+        bx1, by1 = be.GetRight() / 1e6 - 0.5, be.GetBottom() / 1e6 - 0.5
+        x0 = max(bx0, min(args.src[0], args.dst[0]) - args.margin)
+        y0 = max(by0, min(args.src[1], args.dst[1]) - args.margin)
+        x1 = min(bx1, max(args.src[0], args.dst[0]) + args.margin)
+        y1 = min(by1, max(args.src[1], args.dst[1]) + args.margin)
+        bbox = (x0, y0, x1, y1)
+
+    lmap = {"F.Cu": 0, "B.Cu": 1}
+    router = GridRouter(board, bbox=bbox, grid=args.grid, bcu_penalty=args.bcu_penalty)
+    router.route(
+        args.net,
+        (args.src[0], args.src[1]),
+        tuple(lmap[l] for l in args.start_layers),
+        [((args.dst[0], args.dst[1]), tuple(lmap[l] for l in args.goal_layers))],
+        width=args.width,
+    )
+    segs, vias = router.check()
+    out_path = args.out.resolve() if args.out else pcb_path
+    board.Save(str(out_path))
+    print(f"Grid routed {args.net!r}: {segs} segment(s), {vias} via(s) -> {out_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

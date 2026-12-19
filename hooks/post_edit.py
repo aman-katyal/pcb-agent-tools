@@ -47,7 +47,7 @@ def main() -> int:
         rel = _normalize_rel(str(target))
         conv_id = str(payload.get("conversationId") or "default")
 
-        if rel:
+        if rel and not rel.startswith(("scratch/", "tmp/")):
             STATE_DIR.mkdir(parents=True, exist_ok=True)
             edits = _load_json(EDITS_FILE, {})
             conv_files = edits.get(conv_id, [])
@@ -61,17 +61,18 @@ def main() -> int:
 
             violations = check_audit_file(REPO_ROOT, rel)
             if violations:
-                PENDING_LINT_FILE.write_text(
-                    json.dumps({"conversationId": conv_id, "violations": violations}, indent=2),
-                    encoding="utf-8",
-                )
+                pending = _load_json(PENDING_LINT_FILE, {})
+                if "violations" in pending and "conversationId" in pending:
+                    pending = {str(pending["conversationId"]): pending["violations"]}
+                pending[conv_id] = violations
+                PENDING_LINT_FILE.write_text(json.dumps(pending, indent=2), encoding="utf-8")
                 metrics = _load_json(METRICS_FILE, {})
                 conv_m = metrics.get(conv_id) or {}
                 conv_m["lintCatches"] = int(conv_m.get("lintCatches", 0)) + len(violations)
                 metrics[conv_id] = conv_m
                 METRICS_FILE.write_text(json.dumps(metrics, indent=2), encoding="utf-8")
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"[post_edit] warning: {exc}", file=sys.stderr)
     print("{}")
     return 0
 

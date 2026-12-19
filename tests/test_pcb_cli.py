@@ -99,6 +99,12 @@ class TargetResolutionTests(unittest.TestCase):
         self.assertTrue(pcb.resolve_target("verify", ["float"])[0].endswith("X19-Float-Board.kicad_pcb"))
         self.assertTrue(pcb.resolve_target("sync-netlist", ["float"])[0].endswith("X19-Float-Board.kicad_pcb"))
 
+    def test_check_zone_islands_is_read_only_and_resolves_pcb(self) -> None:
+        self.assertIn("check-zone-islands", pcb.IPC_VERBS)
+        self.assertIn("check-zone-islands", pcb.PCB_ARG_VERBS)
+        self.assertNotIn("check-zone-islands", pcb.MUTATING_VERBS)
+        self.assertTrue(pcb.resolve_target("check-zone-islands", ["float"])[0].endswith("X19-Float-Board.kicad_pcb"))
+
     def test_no_arg_verb_rejects_board_key(self) -> None:
         with self.assertRaises(SystemExit) as ctx:
             pcb.resolve_target("clean-dangling", ["float"])
@@ -237,6 +243,7 @@ class EditGuardTests(unittest.TestCase):
             ("add-teardrops", ["float"]),
             ("set-track-width", ["float", "--net", "GND", "--to-width", "0.4"]),
             ("edit-track", ["float", "--net", "GND"]),
+            ("grid-route", ["float", "--net", "GND", "--from", "10", "10", "--to", "20", "20"]),
             ("add-footprint", ["float", "--ref", "FID1", "--lib", "Fiducial.pretty", "--fp", "Fiducial_1mm_Mask2mm", "--x", "118", "--y", "75"]),
         ]
         for verb, rest in cases:
@@ -287,12 +294,42 @@ class BackupTests(unittest.TestCase):
         namespace = argparse.Namespace(verb="clean-dangling", rest=["--apply", "--backup"])
         clean_check = mock.Mock(failed=False)
         with mock.patch.object(pcb, "build_check_run", return_value=clean_check):
-            with mock.patch.object(pcb, "backup_pcb", return_value=None) as backup_fn:
-                with mock.patch.object(pcb.subprocess, "run", return_value=mock.Mock(returncode=0)) as runner:
-                    code, _ = run_cli(pcb.cmd_edit, namespace)
+            with mock.patch.object(pcb, "detect_live_gui_pcb", return_value=None):
+                with mock.patch.object(pcb, "backup_pcb", return_value=None) as backup_fn:
+                    with mock.patch.object(pcb.subprocess, "run", return_value=mock.Mock(returncode=0)) as runner:
+                        code, _ = run_cli(pcb.cmd_edit, namespace)
         self.assertEqual(code, 0)
         backup_fn.assert_called_once_with(Path(pcb.resolve_target("drc", ["float"])[0]))
         runner.assert_called_once()
+
+    def test_clean_dangling_backup_uses_live_gui_board(self) -> None:
+        namespace = argparse.Namespace(verb="clean-dangling", rest=["--apply", "--backup"])
+        clean_check = mock.Mock(failed=False)
+        charger_pcb = Path(pcb.resolve_target("drc", ["charger"])[0])
+        with mock.patch.object(pcb, "build_check_run", return_value=clean_check):
+            with mock.patch.object(pcb, "detect_live_gui_pcb", return_value=charger_pcb):
+                with mock.patch.object(pcb, "backup_pcb", return_value=None) as backup_fn:
+                    with mock.patch.object(pcb.subprocess, "run", return_value=mock.Mock(returncode=0)):
+                        code, _ = run_cli(pcb.cmd_edit, namespace)
+        self.assertEqual(code, 0)
+        backup_fn.assert_called_once_with(charger_pcb)
+
+
+class HookGuardTests(unittest.TestCase):
+    def test_pre_tool_use_blocks_junction_and_real_hook_paths(self) -> None:
+        import json as _json
+        import subprocess as _sp
+
+        hook = AGENTS_DIR / "hooks" / "pre_tool_use.py"
+        for target in (
+            ".agents/hooks/pre_tool_use.py",
+            "pcb-agent-tools/hooks/pre_tool_use.py",
+            str(REPO_ROOT / "pcb-agent-tools" / "hooks.json"),
+        ):
+            payload = _json.dumps({"toolCall": {"name": "edit_file", "args": {"Path": target}}})
+            res = _sp.run([sys.executable, str(hook)], input=payload, capture_output=True, text=True, check=True)
+            decision = _json.loads(res.stdout)
+            self.assertEqual(decision["decision"], "force_ask", target)
 
 
 class ExportGuardTests(unittest.TestCase):
@@ -351,7 +388,7 @@ class RouteCommandBuilderTests(unittest.TestCase):
         self.assertEqual(cmd[:4], ["kicad-py.exe", "route.py", "in.kicad_pcb", "--output"])
         self.assertIn("--layers", cmd)
         self.assertEqual(cmd[cmd.index("--layers") + 1:cmd.index("--layers") + 3], ["F.Cu", "B.Cu"])
-        for flag in ("--fab-tier", "standard", "--escalation", "off", "--no-fix-drc-settings"):
+        for flag in ("--fab-tier", "standard", "--escalation", "off", "--no-fix-drc-settings", "--via-cost", "150"):
             self.assertIn(flag, cmd)
 
     def test_forwards_all_optional_routing_flags(self) -> None:
@@ -409,6 +446,434 @@ class RouteCommandBuilderTests(unittest.TestCase):
                         with mock.patch.object(kicad_ipc_helpers.subprocess, "run", return_value=res) as run_fn:
                             kicad_ipc_helpers.cmd_route(args)
         self.assertEqual(run_fn.call_args.kwargs.get("timeout"), 45)
+
+    def test_strict_sizes_and_route_diff_command(self) -> None:
+        args = self._base_args(strict_sizes=True, diff_pair_gap=0.2, impedance=90.0)
+        cmd = kicad_ipc_helpers.build_route_command(
+            args, "kicad-py.exe", Path("route.py"), Path("in.kicad_pcb"), Path("out.kicad_pcb")
+        )
+        self.assertIn("--strict-sizes", cmd)
+
+        diff_cmd = kicad_ipc_helpers.build_route_diff_command(
+            args, "kicad-py.exe", Path("route_diff.py"), Path("in.kicad_pcb"), Path("out.kicad_pcb")
+        )
+        self.assertIn("--escalation", diff_cmd)
+        self.assertIn("--no-fix-drc-settings", diff_cmd)
+        self.assertIn("--strict-sizes", diff_cmd)
+        self.assertEqual(diff_cmd[diff_cmd.index("--diff-pair-gap") + 1], "0.2")
+        self.assertEqual(diff_cmd[diff_cmd.index("--impedance") + 1], "90.0")
+
+    def test_new_krt_verbs_registered_in_pcb_cli(self) -> None:
+        self.assertIn("route-diff", pcb.MUTATING_VERBS)
+        self.assertNotIn("check-ref-plane", pcb.MUTATING_VERBS)
+        self.assertNotIn("check-power-drop", pcb.MUTATING_VERBS)
+        for verb in ("route-diff", "check-ref-plane", "check-power-drop"):
+            self.assertIn(verb, pcb.IPC_VERBS)
+            self.assertIn(verb, pcb.PCB_ARG_VERBS)
+        self.assertIn("--strict-sizes", pcb.KRT_REQUIRED_ROUTE_FLAGS)
+
+    def test_fab_tier_escalation_and_wildcard_guard(self) -> None:
+        args = self._base_args(fab_tier="advanced", escalation="board")
+        cmd = kicad_ipc_helpers.build_route_command(
+            args, "kicad-py.exe", Path("route.py"), Path("in.kicad_pcb"), Path("out.kicad_pcb")
+        )
+        self.assertEqual(cmd[cmd.index("--fab-tier") + 1], "advanced")
+        self.assertEqual(cmd[cmd.index("--escalation") + 1], "board")
+        args.nets = ["*"]
+        with self.assertRaises(SystemExit):
+            kicad_ipc_helpers.cmd_route(args)
+
+
+class KrtVersionAndUpdateTests(unittest.TestCase):
+    def test_check_krt_version_stale_latest_offline_and_cached(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            krt_dir = root / "KiCadRoutingTools"
+            krt_dir.mkdir()
+            (krt_dir / "VERSION").write_text("0.23.7\n", encoding="utf-8")
+            cache_path = root / "state" / "krt-release-cache.json"
+
+            with mock.patch.object(pcb, "KRT_DIR", krt_dir), mock.patch.object(pcb, "KRT_CACHE_PATH", cache_path):
+                # 1. Offline / failed API fetch emits WARN (never FAIL).
+                run_offline = pcb.CheckRun()
+                with mock.patch.object(pcb, "_fetch_krt_release", side_effect=OSError("offline")):
+                    pcb._check_krt_version(run_offline)
+                self.assertFalse(run_offline.failed)
+                self.assertTrue(any(lvl == "WARN" and "offline" in msg for lvl, msg in run_offline.findings))
+
+                # 2. Stale local version vs fetched 0.24.18 emits WARN + populates cache.
+                run_stale = pcb.CheckRun()
+                with mock.patch.object(pcb, "_fetch_krt_release", return_value={"tag_name": "v0.24.18"}) as m_fetch:
+                    pcb._check_krt_version(run_stale)
+                m_fetch.assert_called_once()
+                self.assertFalse(run_stale.failed)
+                self.assertTrue(any(lvl == "WARN" and "0.23.7 < 0.24.18" in msg for lvl, msg in run_stale.findings))
+                self.assertTrue(cache_path.is_file())
+
+                # 3. Cached fresh + matching local VERSION emits OK without hitting API.
+                (krt_dir / "VERSION").write_text("0.24.18\n", encoding="utf-8")
+                run_ok = pcb.CheckRun()
+                with mock.patch.object(pcb, "_fetch_krt_release", side_effect=AssertionError("should use cache")):
+                    pcb._check_krt_version(run_ok)
+                self.assertFalse(run_ok.failed)
+                self.assertIn(("OK", "KiCadRoutingTools: 0.24.18 (latest)"), run_ok.findings)
+
+    def test_update_router_dry_run_plan_and_rollback_on_bad_smoke_test(self) -> None:
+        import zipfile as _zf
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            krt_dir = root / "KiCadRoutingTools"
+            (krt_dir / "py_router").mkdir(parents=True)
+            (krt_dir / "rust_router").mkdir(parents=True)
+            (krt_dir / "VERSION").write_text("0.23.7\n", encoding="utf-8")
+            (krt_dir / "py_router" / "route.py").write_text("# old route\n", encoding="utf-8")
+            (krt_dir / "rust_router" / "grid_router.pyd").write_bytes(b"OLD_PYD")
+            cache_path = root / "state" / "krt-release-cache.json"
+            backup_dir = root / "backups"
+
+            src_zip = root / "release.zip"
+            with _zf.ZipFile(src_zip, "w") as zf:
+                zf.writestr("drandyhaas-KiCadRoutingTools-abc/VERSION", "0.24.18\n")
+                zf.writestr("drandyhaas-KiCadRoutingTools-abc/py_router/route.py", "# new route\n")
+
+            release_meta = {
+                "tag_name": "v0.24.18",
+                "zipball_url": "https://example.invalid/krt.zip",
+                "assets": [{"name": "grid_router-windows-x86_64.pyd", "browser_download_url": "https://example.invalid/grid_router.pyd"}],
+            }
+
+            def fake_download(url: str, dst: Path, timeout: int = 60) -> None:
+                if url.endswith("krt.zip"):
+                    dst.write_bytes(src_zip.read_bytes())
+                else:
+                    dst.write_bytes(b"NEW_PYD")
+
+            def fake_run(cmd: list[str], **_kwargs) -> mock.Mock:
+                if "-c" in cmd:
+                    return mock.Mock(returncode=0, stdout="", stderr="")
+                # Missing --via-cost on purpose to trigger smoke-test rollback.
+                bad_help = "usage: route.py --fab-tier --escalation --no-fix-drc-settings"
+                return mock.Mock(returncode=0, stdout=bad_help, stderr="")
+
+            with (
+                mock.patch.object(pcb, "KRT_DIR", krt_dir),
+                mock.patch.object(pcb, "KRT_CACHE_PATH", cache_path),
+                mock.patch.object(pcb, "BACKUP_DIR", backup_dir),
+                mock.patch.object(pcb, "_fetch_krt_release", return_value=release_meta),
+            ):
+                plan_ns = argparse.Namespace(apply=False, tag=None, force=False)
+                code_plan, out_plan = run_cli(pcb.cmd_update_router, plan_ns)
+                self.assertEqual(code_plan, 0)
+                self.assertIn("[plan] KiCadRoutingTools 0.23.7 -> 0.24.18", out_plan)
+                self.assertEqual((krt_dir / "VERSION").read_text(encoding="utf-8").strip(), "0.23.7")
+
+                apply_ns = argparse.Namespace(apply=True, tag=None, force=False)
+                with (
+                    mock.patch.object(pcb, "_download_file", side_effect=fake_download),
+                    mock.patch.object(pcb, "find_kicad_cli", return_value=r"C:\Program Files\KiCad\10.0\bin\kicad-cli.exe"),
+                    mock.patch.object(pcb.subprocess, "run", side_effect=fake_run),
+                ):
+                    code_apply, _ = run_cli(pcb.cmd_update_router, apply_ns)
+                self.assertEqual(code_apply, 1)
+                self.assertEqual((krt_dir / "VERSION").read_text(encoding="utf-8").strip(), "0.23.7")
+                self.assertEqual((krt_dir / "rust_router" / "grid_router.pyd").read_bytes(), b"OLD_PYD")
+
+
+class PlacementToolsTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        import placement_tools as pt  # noqa: PLC0415
+
+        cls.pt = pt
+
+    def _sample_board(self) -> dict:
+        return {
+            "board_bbox": [100.0, 100.0, 176.2, 176.2],
+            "track_count": 0,
+            "via_count": 0,
+            "silk_text_count": 2,
+            "zones": [],
+            "fps": [
+                {
+                    "ref": "U1",
+                    "value": "RF",
+                    "fpid": "RF:Module",
+                    "layer": "F.Cu",
+                    "x": 130.0,
+                    "y": 110.0,
+                    "rot": 0.0,
+                    "crt": [128.0, 108.0, 134.0, 114.0],
+                    "pad_bb": [129.0, 109.0, 133.0, 113.0],
+                    "bb": [128.0, 108.0, 6.0, 6.0],
+                    "pads": [["1", 130.0, 110.0, "/rf/RF SCK", 0.8, True], ["2", 132.0, 110.0, "GND", 0.8, True]],
+                },
+                {
+                    "ref": "U2",
+                    "value": "MCU",
+                    "fpid": "Package_QFP:LQFP-48",
+                    "layer": "F.Cu",
+                    "x": 130.0,
+                    "y": 130.0,
+                    "rot": 0.0,
+                    "crt": [126.0, 126.0, 134.0, 134.0],
+                    "pad_bb": [126.5, 126.5, 133.5, 133.5],
+                    "bb": [126.0, 126.0, 8.0, 8.0],
+                    "pads": [
+                        ["1", 130.0, 127.0, "/rf/RF SCK", 0.0, False],
+                        ["2", 130.0, 133.0, "/stm32/EXP_PA4", 0.0, False],
+                        ["3", 133.0, 130.0, "3.3 V", 0.0, False],
+                    ],
+                },
+                {
+                    "ref": "J10",
+                    "value": "EXP",
+                    "fpid": "Connector:PinHeader",
+                    "layer": "F.Cu",
+                    "x": 160.0,
+                    "y": 130.0,
+                    "rot": 0.0,
+                    "crt": [158.0, 128.0, 162.0, 132.0],
+                    "pad_bb": [159.0, 129.0, 161.0, 131.0],
+                    "bb": [158.0, 128.0, 4.0, 4.0],
+                    "pads": [["1", 160.0, 130.0, "/stm32/EXP_PA4", 1.0, True]],
+                },
+                {
+                    "ref": "C1",
+                    "value": "100nF",
+                    "fpid": "Capacitor_SMD:C_0603",
+                    "layer": "F.Cu",
+                    "x": 135.5,
+                    "y": 130.0,
+                    "rot": 0.0,
+                    "crt": [133.5, 129.0, 136.5, 131.0],
+                    "pad_bb": [134.5, 129.5, 136.0, 130.5],
+                    "bb": [133.5, 129.0, 3.0, 2.0],
+                    "pads": [["1", 134.8, 130.0, "3.3 V", 0.0, False], ["2", 136.0, 130.0, "GND", 0.0, False]],
+                },
+                {
+                    "ref": "H1",
+                    "value": "M3",
+                    "fpid": "MountingHole:MountingHole_3.2mm_M3",
+                    "layer": "F.Cu",
+                    "x": 103.0,
+                    "y": 103.0,
+                    "rot": 0.0,
+                    "crt": [101.0, 101.0, 105.0, 105.0],
+                    "pad_bb": [101.4, 101.4, 104.6, 104.6],
+                    "bb": [101.0, 101.0, 4.0, 4.0],
+                    "pads": [["1", 103.0, 103.0, "", 3.2, True]],
+                },
+            ],
+        }
+
+    def test_placement_verbs_registered_and_gated(self) -> None:
+        for verb in (
+            "inspect-board",
+            "check-placement",
+            "render-ratsnest",
+            "score-rotation",
+            "apply-placement",
+            "diff-erc",
+            "check-models",
+            "fix-model-scales",
+        ):
+            self.assertIn(verb, pcb.PLACEMENT_VERBS)
+        self.assertIn("apply-placement", pcb.MUTATING_VERBS)
+        self.assertIn("fix-model-scales", pcb.MUTATING_VERBS)
+        self.assertNotIn("check-placement", pcb.MUTATING_VERBS)
+        self.assertNotIn("check-models", pcb.MUTATING_VERBS)
+        self.assertNotIn("diff-erc", pcb.PCB_ARG_VERBS)
+        self.assertTrue(pcb.resolve_target("check-placement", ["float"])[0].endswith("X19-Float-Board.kicad_pcb"))
+        self.assertEqual(pcb.resolve_target("diff-erc", ["a.json", "b.json"]), ["a.json", "b.json"])
+        self.assertEqual(pcb.resolve_target("check-models", ["rf module.kicad_mod"]), ["rf module.kicad_mod"])
+        self.assertEqual(pcb.resolve_target("fix-model-scales", ["rf module.kicad_mod"]), ["rf module.kicad_mod"])
+
+    def test_fix_model_scales_text_resets_scale_and_offsets_z(self) -> None:
+        sample = (
+            '(kicad_pcb (version 20241229)\n'
+            '\t(footprint "RF:Mod" (at 10 10 0)\n'
+            '\t\t(property "Reference" "U1")\n'
+            '\t\t(model "${KICAD10_3DMODEL_DIR}/PinSocket_1x05.step"\n'
+            '\t\t\t(offset (xyz 0 0 0))\n'
+            '\t\t\t(scale (xyz 1 1 0.538))\n'
+            '\t\t\t(rotate (xyz 0 0 -90))\n'
+            '\t\t)\n'
+            '\t\t(model "${KICAD10_3DMODEL_DIR}/PinHeader_1x05.step"\n'
+            '\t\t\t(offset (xyz 0 0 6.09))\n'
+            '\t\t\t(scale (xyz 1 1 0.6))\n'
+            '\t\t\t(rotate (xyz 180 0 90))\n'
+            '\t\t)\n'
+            '\t\t(model "${KIPRJMOD}/CustomComponents/RFM95W_v5.step"\n'
+            '\t\t\t(offset (xyz -2.54 -27.94 6.1))\n'
+            '\t\t\t(scale (xyz 1 1 1))\n'
+            '\t\t\t(rotate (xyz -90 0 0))\n'
+            '\t\t)\n'
+            '\t)\n'
+            '\t(footprint "Other:Part" (at 30 30 0)\n'
+            '\t\t(property "Reference" "U2")\n'
+            '\t\t(model "${KICAD10_3DMODEL_DIR}/Other.step"\n'
+            '\t\t\t(offset (xyz 0 0 0))\n'
+            '\t\t\t(scale (xyz 1 1 0.5))\n'
+            '\t\t\t(rotate (xyz 0 0 0))\n'
+            '\t\t)\n'
+            '\t)\n)\n'
+        )
+        updated, changes, hits = self.pt.fix_model_scales_text(
+            sample,
+            ref_filter="U1",
+            z_offsets=[("PinHeader_1x05", 11.04), ("RFM95W_v5.step", 11.04)],
+        )
+        self.assertEqual(len(changes), 3)
+        self.assertEqual(hits, {"PinHeader_1x05": 1, "RFM95W_v5.step": 1})
+        self.assertIn("(scale (xyz 1 1 1))", updated)
+        self.assertIn("(offset (xyz 0 0 11.04))", updated)
+        self.assertIn("(offset (xyz -2.54 -27.94 11.04))", updated)
+        self.assertIn("(scale (xyz 1 1 0.5))", updated)
+        # Second pass is idempotent
+        updated2, changes2, _ = self.pt.fix_model_scales_text(
+            updated,
+            ref_filter="U1",
+            z_offsets=[("PinHeader_1x05", 11.04), ("RFM95W_v5.step", 11.04)],
+        )
+        self.assertEqual(updated2, updated)
+        self.assertEqual(changes2, [])
+
+    def test_rect_gap_radial_max_and_seg_cross(self) -> None:
+        self.assertAlmostEqual(self.pt.rect_gap((0, 0, 2, 2), (5, 0, 7, 2)), 3.0)
+        self.assertAlmostEqual(self.pt.rect_gap((0, 0, 3, 3), (2, 1, 5, 4)), -1.0)
+        self.assertAlmostEqual(self.pt.radial_max((10, 20, 14, 23), 10, 20), 5.0)
+        self.assertTrue(self.pt.seg_cross((0, 0), (2, 2), (0, 2), (2, 0)))
+        self.assertFalse(self.pt.seg_cross((0, 0), (2, 0), (2, 0), (2, 2)))
+
+    def test_analyze_placement_detects_overlap_and_decap(self) -> None:
+        rep = self.pt.analyze_placement(self._sample_board(), decap_ic="U2", decap_caps=["C1"])
+        self.assertEqual(len(rep["overlaps"]), 1)
+        self.assertEqual({rep["overlaps"][0]["a"], rep["overlaps"][0]["b"]}, {"U2", "C1"})
+        self.assertAlmostEqual(rep["decap_distances"]["C1"], 1.8, places=2)
+        self.assertIn("H1", rep["hole_clearances"])
+        self.assertGreater(rep["hpwl_mm"], 0.0)
+
+    def test_score_rotations_and_pair_cross(self) -> None:
+        rep = self.pt.score_rotations(self._sample_board(), "U2", angles=[0, 90, 180, 270], pair_cross=("RF", "EXP"))
+        self.assertEqual(len(rep["scores"]), 4)
+        self.assertTrue(rep["scores"][0]["current"])
+        self.assertEqual(rep["pair_cross"], ["RF", "EXP"])
+
+    def test_diff_erc_reports(self) -> None:
+        import json as _json
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td) / "base.json"
+            cand = Path(td) / "cand.json"
+            base.write_text(_json.dumps({"sheets": [{"violations": [
+                {"severity": "warning", "type": "t1", "description": "kept"},
+                {"severity": "warning", "type": "t2", "description": "fixed"},
+            ]}]}), encoding="utf-8")
+            cand.write_text(_json.dumps({"sheets": [{"violations": [
+                {"severity": "warning", "type": "t1", "description": "kept"},
+                {"severity": "error", "type": "t3", "description": "new bug"},
+            ]}]}), encoding="utf-8")
+            diff = self.pt.diff_erc_reports(base, cand)
+            self.assertEqual(diff["baseline_total"], 2)
+            self.assertEqual(diff["new_total"], 2)
+            self.assertEqual(len(diff["added"]), 1)
+            self.assertEqual(diff["added"][0]["description"], "new bug")
+            self.assertEqual(len(diff["removed"]), 1)
+            self.assertEqual(diff["removed"][0]["description"], "fixed")
+
+    def test_render_ratsnest_png_writes_valid_image(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "ratsnest.png"
+            res = self.pt.render_ratsnest_png(self._sample_board(), out, title="Unit Test", scale=6.0)
+            self.assertTrue(out.is_file())
+            self.assertGreater(out.stat().st_size, 1000)
+            self.assertEqual(res["mst_edges"], 2)
+
+
+class NewCliToolsTests(unittest.TestCase):
+    def test_report_tools_filters_drc(self) -> None:
+        import json
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            rpt = Path(tmp) / "drc.json"
+            rpt.write_text(json.dumps({
+                "violations": [
+                    {"type": "clearance", "severity": "error", "description": "U2 pad 1 GND vs +3V3", "items": []},
+                    {"type": "silk_over_copper", "severity": "warning", "description": "R1 ref", "items": []},
+                ],
+                "unconnected_items": [],
+            }), encoding="utf-8")
+            res = subprocess.run(
+                [sys.executable, str(AGENTS_DIR / "skills" / "auditing-pcb-design" / "scripts" / "report_tools.py"),
+                 "drc", str(rpt), "--severity", "error", "--ref", "U2"],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertIn("1 matching", res.stdout)
+            self.assertIn("clearance", res.stdout)
+            self.assertNotIn("silk_over_copper", res.stdout)
+
+    def test_sch_tools_find_blocks_and_pad_nets(self) -> None:
+        sys.path.insert(0, str(AGENTS_DIR / "skills" / "editing-kicad-pcb" / "scripts"))
+        import sch_tools
+        with tempfile.TemporaryDirectory() as tmp:
+            pcb_file = Path(tmp) / "demo.kicad_pcb"
+            pcb_file.write_text(
+                '(kicad_pcb\n  (footprint "R_0603"\n    (property "Reference" "R1")\n'
+                '    (pad "1" smd rect (net "+3V3"))\n    (pad "2" smd rect (net "GND"))\n  )\n)\n',
+                encoding="utf-8",
+            )
+            nets = sch_tools._parse_pcb_pad_nets(pcb_file)
+            self.assertEqual(nets[("R1", "1")], "+3V3")
+            self.assertEqual(nets[("R1", "2")], "GND")
+
+    def test_pcb_parser_registers_new_verbs_and_commands(self) -> None:
+        parser = pcb.build_parser()
+        for v in ("inspect-silk", "inspect-zones", "edit-zone", "check-power-pads", "fanout-pads", "sch-inspect", "sch-net", "check-parity", "sch-edit"):
+            args = parser.parse_args(["edit", v])
+            self.assertEqual(args.verb, v)
+        self.assertIn("sch-edit", pcb.MUTATING_VERBS)
+        self.assertEqual(parser.parse_args(["query", "drc"]).command, "query")
+        self.assertEqual(parser.parse_args(["datasheet", "extract", "x.pdf"]).command, "datasheet")
+        self.assertEqual(parser.parse_args(["bom", "combine", "a.csv"]).command, "bom")
+
+    def test_sch_edit_ops_and_paren_balance(self) -> None:
+        sys.path.insert(0, str(AGENTS_DIR / "skills" / "editing-kicad-pcb" / "scripts"))
+        import sch_tools
+        sample = (
+            '(kicad_sch\n'
+            '\t(hierarchical_label "RF INT" (shape input)\n'
+            '\t\t(at 92.71 60.96 180)\n'
+            '\t)\n'
+            '\t(symbol (lib_id "Device:R") (at 10 20 0)\n'
+            '\t\t(property "Reference" "R1")\n'
+            '\t\t(property "Value" "10k")\n'
+            '\t)\n'
+            ')\n'
+        )
+        out = sch_tools._apply_sch_op(sample, {"op": "move-label", "name": "RF INT", "old_x": 92.71, "old_y": 60.96, "x": 163.83, "y": 76.20, "ang": 0}, 1)
+        out = sch_tools._apply_sch_op(out, {"op": "set-prop", "ref": "R1", "prop": "Value", "value": "4.7k"}, 2)
+        sch_tools._check_parens_balanced(out)
+        self.assertIn("(at 163.83 76.2 0)", out)
+        self.assertIn('(property "Value" "4.7k")', out)
+
+    def test_backup_preserves_suffix(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bak_dir = Path(tmp) / "backups"
+            src = Path(tmp) / "stm32.kicad_sch"
+            src.write_text("(kicad_sch)\n", encoding="utf-8")
+            with mock.patch.object(pcb, "BACKUP_DIR", bak_dir):
+                snap = pcb.backup_pcb(src)
+            self.assertIsNotNone(snap)
+            assert snap is not None
+            self.assertTrue(snap.name.startswith("stm32-"))
+            self.assertEqual(snap.suffix, ".kicad_sch")
+
+    def test_datasheet_page_spec_parser(self) -> None:
+        sys.path.insert(0, str(AGENTS_DIR / "skills" / "auditing-pcb-design" / "scripts"))
+        import datasheet_tool
+        self.assertEqual(datasheet_tool.parse_page_spec("1,3-5"), {1, 3, 4, 5})
+        self.assertIsNone(datasheet_tool.parse_page_spec(None))
 
 
 if __name__ == "__main__":

@@ -10,9 +10,12 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
-PROTECTED_EXACT = {".agents/hooks.json"}
-PROTECTED_PREFIXES = (".agents/hooks/",)
-PROTECTED_EXTS = (".kicad_sch", ".kicad_pcb", ".kicad_pro", ".kicad_sym", ".kicad_mod")
+PROTECTED_EXACT = {".agents/hooks.json", "pcb-agent-tools/hooks.json"}
+PROTECTED_PREFIXES = (".agents/hooks/", "pcb-agent-tools/hooks/")
+PROTECTED_EXTS = (".kicad_sch", ".kicad_pcb", ".kicad_pro", ".kicad_sym", ".kicad_mod", ".kicad_dru")
+
+MULTILINE_PY_C_RE = re.compile(r"\bpython(?:3)?\s+-c\s+(['\"])[\s\S]*?\n[\s\S]*?\1", re.IGNORECASE)
+RG_WIN_GLOB_RE = re.compile(r"\brg\b[^\n;|&]*\s[^\s'\"-]*\*\.[\w]+")
 
 DESTRUCTIVE_CMD_RE = re.compile(
     r"(?:"
@@ -26,16 +29,36 @@ DESTRUCTIVE_CMD_RE = re.compile(
 )
 
 
-def _normalize_rel(raw_path: str) -> str | None:
+def _candidate_rels(raw_path: str) -> list[str]:
+    """Return both lexical and symlink-resolved repo-relative paths so junctions cannot bypass guards."""
     if not raw_path:
-        return None
-    p = Path(raw_path)
-    if not p.is_absolute():
-        p = REPO_ROOT / p
+        return []
+    import os
+
+    raw_p = Path(raw_path)
+    candidates: list[str] = []
+    if not raw_p.is_absolute():
+        lex = Path(os.path.normpath(str(raw_p))).as_posix().lstrip("./")
+        if lex and not lex.startswith("../"):
+            candidates.append(lex)
+        raw_p = REPO_ROOT / raw_p
+    else:
+        for root in (REPO_ROOT, REPO_ROOT.resolve()):
+            try:
+                lex_abs = Path(os.path.normpath(str(raw_p))).relative_to(Path(os.path.normpath(str(root)))).as_posix()
+                candidates.append(lex_abs)
+            except ValueError:
+                pass
     try:
-        return p.resolve().relative_to(REPO_ROOT.resolve()).as_posix()
+        resolved = raw_p.resolve().relative_to(REPO_ROOT.resolve()).as_posix()
+        candidates.append(resolved)
     except ValueError:
-        return None
+        pass
+    seen: list[str] = []
+    for c in candidates:
+        if c not in seen:
+            seen.append(c)
+    return seen
 
 
 def main() -> int:
@@ -48,19 +71,20 @@ def main() -> int:
 
         if name in {"edit_file", "write_file"}:
             target = args.get("Path") or args.get("path") or ""
-            rel = _normalize_rel(str(target))
-            if rel and (rel in PROTECTED_EXACT or rel.startswith(PROTECTED_PREFIXES)):
-                print(
-                    json.dumps(
-                        {
-                            "decision": "force_ask",
-                            "reason": f"Protected harness guardrail file ({rel}); confirm edit before proceeding.",
-                        }
+            rels = _candidate_rels(str(target))
+            for rel in rels:
+                if rel in PROTECTED_EXACT or rel.startswith(PROTECTED_PREFIXES):
+                    print(
+                        json.dumps(
+                            {
+                                "decision": "force_ask",
+                                "reason": f"Protected harness guardrail file ({rel}); confirm edit before proceeding.",
+                            }
+                        )
                     )
-                )
-                return 0
+                    return 0
 
-            check_target = rel or str(target)
+            check_target = rels[0] if rels else str(target)
             if check_target.lower().endswith(PROTECTED_EXTS):
                 print(
                     json.dumps(
@@ -84,8 +108,28 @@ def main() -> int:
                     )
                 )
                 return 0
-    except Exception:
-        pass
+            if MULTILINE_PY_C_RE.search(cmd):
+                print(
+                    json.dumps(
+                        {
+                            "decision": "force_ask",
+                            "reason": "Multi-line python -c breaks quoting in PowerShell; write to scratch/*.py and run python scratch/*.py instead.",
+                        }
+                    )
+                )
+                return 0
+            if RG_WIN_GLOB_RE.search(cmd):
+                print(
+                    json.dumps(
+                        {
+                            "decision": "force_ask",
+                            "reason": "Unquoted glob passed to rg fails on Windows (os error 123); use explicit file paths or -g '<glob>' instead.",
+                        }
+                    )
+                )
+                return 0
+    except Exception as exc:
+        print(f"[pre_tool_use] warning: {exc}", file=sys.stderr)
 
     print(json.dumps({"decision": "allow"}))
     return 0

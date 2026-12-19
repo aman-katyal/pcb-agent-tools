@@ -473,6 +473,78 @@ def check_copper_balance(zones: list[dict], segments: list[dict], outline_area_m
     return {"by_layer_pct": pct, "outer_imbalance_pct": imbalance, "warnings": warnings}
 
 
+def check_fcu_gnd_pour(zones: list[dict], outline_area_mm2: float, min_pct: float = 30.0) -> list[dict]:
+    """Flag large F.Cu GND pours on 4-layer boards that already have inner GND planes."""
+    if outline_area_mm2 <= 0:
+        return []
+    has_inner_gnd = any(
+        z.get("net") == "GND" and any(lay in ("In1.Cu", "In2.Cu") for lay in z.get("layers", []))
+        for z in zones
+    )
+    if not has_inner_gnd:
+        return []
+    fcu_gnd_mm2 = sum(
+        z.get("filled_area_mm2", {}).get("F.Cu", 0.0)
+        for z in zones
+        if z.get("net") == "GND" and "F.Cu" in z.get("layers", [])
+    )
+    pct = round(100.0 * fcu_gnd_mm2 / outline_area_mm2, 1)
+    if pct < min_pct:
+        return []
+    return [{"net": "GND", "layer": "F.Cu", "area_pct": pct}]
+
+
+def check_bcu_signal_share(segments: list[dict], power_nets: set[str] | None = None, max_bcu_pct: float = 25.0) -> list[dict]:
+    """Flag boards where non-power signal traces rely heavily on B.Cu instead of staying cleanly on F.Cu."""
+    pwr = power_nets or set()
+    f_len = 0.0
+    b_len = 0.0
+    for s in segments:
+        net = s.get("net", "")
+        if not net or net in pwr or any(tok in net for tok in _POWER_WIDTH_EXEMPT_TOKENS):
+            continue
+        seg_len = math.hypot(s["x2"] - s["x1"], s["y2"] - s["y1"])
+        if s["layer"] == "F.Cu":
+            f_len += seg_len
+        elif s["layer"] == "B.Cu":
+            b_len += seg_len
+    total = f_len + b_len
+    if total < 50.0:
+        return []
+    bcu_pct = round(100.0 * b_len / total, 1)
+    if bcu_pct <= max_bcu_pct:
+        return []
+    return [{"bcu_pct": bcu_pct, "bcu_mm": round(b_len, 1), "total_mm": round(total, 1)}]
+
+
+def check_non_orthogonal_passives(pcb_text: str) -> list[dict]:
+    """Flag R*/C*/L* passives rotated off orthogonal 0/90 (or 45 deg when a 45-deg IC exists)."""
+    has_45_ic = False
+    passives: list[tuple[str, float, float, float]] = []
+    for blk in extract_sexpr_blocks(pcb_text, "footprint"):
+        rm = re.search(r'\(property\s+"Reference"\s+"([^"]+)"', blk)
+        am = re.search(r"\(at\s+([-\d.]+)\s+([-\d.]+)(?:\s+([-\d.]+))?\)", blk)
+        if not (rm and am):
+            continue
+        ref = rm.group(1)
+        raw_rot = float(am.group(3) or 0.0)
+        if re.match(r"^U\d+$", ref):
+            r45 = raw_rot % 45.0
+            r90 = raw_rot % 90.0
+            if min(r45, 45.0 - r45) <= 0.5 and min(r90, 90.0 - r90) > 0.5:
+                has_45_ic = True
+        elif re.match(r"^[RCL]\d+$", ref):
+            passives.append((ref, raw_rot, float(am.group(1)), float(am.group(2))))
+
+    step = 45.0 if has_45_ic else 90.0
+    hits: list[dict] = []
+    for ref, raw_rot, x, y in passives:
+        rem = raw_rot % step
+        if min(rem, step - rem) > 0.5:
+            hits.append({"ref": ref, "rot_deg": round(raw_rot, 1), "x": round(x, 2), "y": round(y, 2)})
+    return hits
+
+
 _POWER_WIDTH_EXEMPT_TOKENS = ("GND", "3.3 V", "5 V", "12 V", "SYS_LOAD", "VBUS", "VBAT", "PWR", "-SW)", "VIN", "J5-Pin_1", "J4-Pin_1", "OUT1", "OUT2")
 
 
@@ -1293,6 +1365,12 @@ def collect_layout_findings(lq: dict) -> list[dict]:
         out.append({"check": "overlapping_blob_traces", "kind": item["kind"], "severity": "warning", "net": item["net"], "layer": item["layer"], "x": item["x"], "y": item["y"], "message": msg})
     for w in lq.get("copper_balance", {}).get("warnings", []):
         out.append({"check": "copper_balance", "kind": "copper_balance", "severity": "warning", "net": "", "layer": "F.Cu/B.Cu", "x": None, "y": None, "message": w})
+    for item in lq.get("fcu_gnd_pour", []):
+        out.append({"check": "fcu_gnd_pour", "kind": "fcu_gnd_pour", "severity": "note", "net": item["net"], "layer": item["layer"], "x": None, "y": None, "message": f"F.Cu GND pour covers {item['area_pct']}% of board despite inner GND plane(s); keep GND on In1.Cu/In2.Cu for cleaner F.Cu routing"})
+    for item in lq.get("bcu_signal_share", []):
+        out.append({"check": "bcu_signal_share", "kind": "bcu_signal_share", "severity": "note", "net": "", "layer": "B.Cu", "x": None, "y": None, "message": f"B.Cu carries {item['bcu_pct']}% of signal trace length ({item['bcu_mm']}/{item['total_mm']}mm); bias signals to F.Cu"})
+    for item in lq.get("non_orthogonal_passives", []):
+        out.append({"check": "non_orthogonal_passives", "kind": "non_orthogonal_passive", "severity": "note", "net": item["ref"], "layer": "", "x": item["x"], "y": item["y"], "message": f"Passive {item['ref']} rotated {item['rot_deg']} deg (prefer 0/90/180/270)"})
     for item in lq.get("excessive_vias", []):
         out.append({"check": "excessive_vias", "kind": "excessive_vias", "severity": "note", "net": item["net"], "layer": "F.Cu/B.Cu", "x": None, "y": None, "message": f"{item['vias']} vias across {item['pads']} pads"})
     for item in lq.get("route_detours", []):
@@ -1323,6 +1401,9 @@ def audit_layout_quality(pcb_path: Path) -> dict:
         "teardrop_count": geom["teardrop_count"],
         "missing_return_vias": check_return_vias(geom["segments"], geom["vias"], high_speed_nets=roles["high_speed"]),
         "copper_balance": check_copper_balance(geom["zones"], geom["segments"], geom["outline_area_mm2"]),
+        "fcu_gnd_pour": check_fcu_gnd_pour(geom["zones"], geom["outline_area_mm2"]),
+        "bcu_signal_share": check_bcu_signal_share(geom["segments"], power_nets=roles["power"]),
+        "non_orthogonal_passives": check_non_orthogonal_passives(text),
         "signal_width_steps": check_signal_width_steps(geom["segments"], power_nets=roles["power"]),
         "netclass_widths": check_netclass_widths(pcb_path, geom["segments"]),
         "return_path_continuity": check_return_path_continuity(geom["zones"], geom["segments"], high_speed_nets=roles["high_speed"]),

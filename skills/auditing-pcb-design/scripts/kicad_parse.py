@@ -134,8 +134,11 @@ def parse_pcb_footprints(pcb_path: Path) -> list[dict]:
         fp_name, body = m.group(1).strip(), m.group(2)
         ref_m = re.search(r'\(property\s+"Reference"\s+"([^"]+)"', body)
         val_m = re.search(r'\(property\s+"Value"\s+"([^"]+)"', body)
+        at_m = re.search(r'\(at\s+([-\d.]+)\s+([-\d.]+)', body.split("(pad ")[0])
         ref = ref_m.group(1).strip() if ref_m else ""
         val = val_m.group(1).strip() if val_m else ""
+        fx = float(at_m.group(1)) if at_m else None
+        fy = float(at_m.group(2)) if at_m else None
 
         pad_nets: dict[str, str] = {}
         pad_funcs: dict[str, str] = {}
@@ -154,6 +157,9 @@ def parse_pcb_footprints(pcb_path: Path) -> list[dict]:
             "ref": ref,
             "footprint": fp_name,
             "value": val,
+            "x": fx,
+            "y": fy,
+            "nets": pad_nets,
             "pad_nets": pad_nets,
             "pad_funcs": pad_funcs,
         })

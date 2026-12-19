@@ -144,6 +144,13 @@ def render_board(kicad_cli: str, pcb_path: Path, render_dir: Path, width: int, h
     return outputs
 
 
+def _tp_count(dfm_q: dict) -> int:
+    tp = dfm_q.get("test_points")
+    if isinstance(tp, dict):
+        return int(tp.get("count", 0))
+    return len(tp or [])
+
+
 def print_report(
     board_dir: Path,
     kicad_ver: str,
@@ -310,7 +317,7 @@ def print_report(
         dp = dfm_q.get("decoupling_proximity", [])
         ep = dfm_q.get("exposed_pad_paste", [])
         m3d = dfm_q.get("models_3d", {})
-        print(f"    - 3D Models: {m3d.get('ok', 0)} OK, {len(m3d.get('missing', []))} missing, {len(m3d.get('broken', []))} broken | M3 Keepout hits: {len(m3)} | Far decoupling: {len(dp)} | Solid EP paste: {len(ep)}")
+        print(f"    - 3D Models: {m3d.get('ok', 0)} OK, {len(m3d.get('missing', []))} missing, {len(m3d.get('broken', []))} broken, {len(m3d.get('scaled', []))} scaled | M3 Keepout hits: {len(m3)} | Far decoupling: {len(dp)} | Solid EP paste: {len(ep)}")
         for hit in m3[:10]:
             print(f"      * WARNING: M3 keepout (<3.2mm): {hit['kind']} [{hit['net']}] @ ({hit['x']},{hit['y']}) dist={hit['dist_mm']}mm")
         for d in dp[:10]:
@@ -319,8 +326,12 @@ def print_report(
             print(f"      * WARNING: Refdes/silk hygiene [{rh['kind']}]: {rh['message']}")
         for e in ep[:10]:
             print(f"      * WARNING: Unsegmented exposed-pad paste: {e['ref']} ({e['size_mm'][0]}x{e['size_mm'][1]}mm)")
+        for ev in dfm_q.get("ep_thermal_vias", [])[:10]:
+            print(f"      * WARNING: Sparse thermal vias in GND EP: {ev['ref']} ({ev['size_mm'][0]}x{ev['size_mm'][1]}mm, {ev['via_count']} vias)")
         if m3d.get("missing") or m3d.get("broken"):
             print(f"      * WARNING: 3D model gaps: missing={m3d.get('missing', [])[:10]} broken={m3d.get('broken', [])[:10]}")
+        for sm in m3d.get("scaled", [])[:10]:
+            print(f"      * WARNING: Non-unity 3D model scale: {sm['ref']} {sm['model']} scale={sm['scale']}")
 
     print("\n[4.5] Electrical & Cross-Board Deterministic Checks")
     if elec["findings"]:
@@ -353,7 +364,7 @@ def print_report(
     print(f"  Board      : {board_dir.name} ({git.get('head', git.get('commit', '?'))})")
     print(f"  ERC / DRC  : {erc['errors']}E/{erc['warnings']}W | {drc['errors']}E/{drc['warnings']}W | Unconnected: {drc['unconnected']} | Parity: {parity_status}")
     print(f"  Geometry   : {format_geometry_summary(lq)}")
-    print(f"  DFM / Mech : TestPoints={len(dq.get('test_points', []))} | 3D_OK={m3d.get('ok', 0)} | 3D_Missing={len(m3d.get('missing', []))} | 3D_Broken={len(m3d.get('broken', []))}")
+    print(f"  DFM / Mech : TestPoints={_tp_count(dq)} | 3D_OK={m3d.get('ok', 0)} | 3D_Unverified={m3d.get('unverified', 0)} | 3D_Missing={len(m3d.get('missing', []))} | 3D_Broken={len(m3d.get('broken', []))} | 3D_Scaled={len(m3d.get('scaled', []))}")
     print(f"  Elec / Peer: Electrical={len(elec['findings'])} | CrossBoard={len(cross)} | Hygiene={len(hygiene)}")
 
 
@@ -371,6 +382,8 @@ def main() -> None:
     parser.add_argument("--digikey-bom", type=Path, default=None, help="Optional DigiKey Cart/BOM CSV to cross-check")
     parser.add_argument("--show-filtered", action="store_true", help="Print suppressed <2.5mm high-current stubs")
     parser.add_argument("--json-summary", action="store_true", help="Print JSON summary to stdout instead of text")
+    parser.add_argument("--fail-on-drc", action="store_true", help="Exit 1 if DRC errors > 0 or unconnected > 0")
+    parser.add_argument("--fail-on-quality", action="store_true", help="Exit 1 if bare-minimum quality bar has violations")
     args = parser.parse_args()
 
     board_dir = args.board_dir.resolve()
@@ -425,16 +438,18 @@ def main() -> None:
         "geometry": {key: len(layout_q.get(key, [])) for _label, key in LAYOUT_GEOMETRY_KEYS},
         "layout_finding_count": len(layout_q.get("findings", [])),
         "dfm": {
-            "test_points": len(dfm_q.get("test_points", [])),
+            "test_points": _tp_count(dfm_q),
             "models_3d_ok": dfm_q.get("models_3d", {}).get("ok", 0),
+            "models_3d_unverified": dfm_q.get("models_3d", {}).get("unverified", 0),
             "models_3d_missing": len(dfm_q.get("models_3d", {}).get("missing", [])),
             "models_3d_broken": len(dfm_q.get("models_3d", {}).get("broken", [])),
+            "models_3d_scaled": len(dfm_q.get("models_3d", {}).get("scaled", [])),
         },
         "electrical_findings": len(elec["findings"]),
         "cross_board_issues": len(cross),
         "hygiene_warnings": len(hygiene),
     }
-    sfx = args.suffix if args.suffix is not None else ("-charger" if "charging" in board_dir.name.lower() else "")
+    sfx = args.suffix if args.suffix is not None else ("-charger" if "charg" in board_dir.name.lower() else "")
     (out_dir / f"audit-summary{sfx}.json").write_text(json.dumps(summary_payload, indent=2), encoding="utf-8")
 
     if args.json_summary:
@@ -459,6 +474,25 @@ def main() -> None:
         print_report(board_dir, kicad_ver, args.mode, git, erc, drc, pcb, sch_bom, elec, cross, hygiene, renders, args.power_min_mm, digikey_bom, args.show_filtered, layout_q, dfm_q)
         if incomplete_layers:
             print(f"\n[!] AUDIT INCOMPLETE: failed layers = {incomplete_layers}")
+
+    if args.fail_on_drc and (drc["errors"] > 0 or drc["unconnected"] > 0):
+        sys.exit(1)
+    if args.fail_on_quality:
+        quality_hits: list[str] = []
+        if drc["errors"] > 0 or drc["unconnected"] > 0:
+            quality_hits.append(f"drc={drc['errors']}E/{drc['unconnected']}unconn")
+        for vtype in ("track_dangling", "via_dangling", "hole_to_hole"):
+            if drc["by_type"].get(vtype, 0) > 0:
+                quality_hits.append(f"{vtype}={drc['by_type'][vtype]}")
+        for key in ("acute_angles", "right_angles", "non_octilinear", "padless_pour_artifacts", "overlapping_blob_traces"):
+            if layout_q.get(key):
+                quality_hits.append(f"{key}={len(layout_q[key])}")
+        crowded = [h for h in dfm_q.get("refdes_silk_hygiene", []) if h.get("kind") == "crowded_refdes"]
+        if crowded:
+            quality_hits.append(f"crowded_refdes={len(crowded)}")
+        if quality_hits:
+            print(f"\n[!] QUALITY GATE FAILED: {', '.join(quality_hits)}", file=sys.stderr)
+            sys.exit(1)
 
 
 if __name__ == "__main__":

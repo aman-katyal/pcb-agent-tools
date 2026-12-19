@@ -14,7 +14,8 @@ GROUND_TRUTH_PATH = REPO_ROOT / "docs" / "ground-truth-facts.md"
 LESSONS_PATH = REPO_ROOT / "docs" / "lessons.md"
 
 BOARD_REPOS = ("X19-Float-Board", "X-19-Float-Battery-Charging-Board")
-RECORDED_SHA_RE = re.compile(r"`([^`]+)`\s*\(`([0-9a-fA-F]{6,12})`\)")
+STATUS_REPOS = ("X19-Float-Board", "X-19-Float-Battery-Charging-Board", "pcb-agent-tools")
+RECORDED_SHA_RE = re.compile(r"`([^`]+)`\s*\([^)]*?`([0-9a-fA-F]{7,12})`")
 LESSON_ROW_RE = re.compile(r"^\|\s*(L-\d+)\s*\|\s*[^|]+\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|")
 
 
@@ -91,14 +92,15 @@ def main() -> int:
         repo_summaries: list[str] = []
         stale_warnings: list[str] = []
 
-        for name in BOARD_REPOS:
+        for name in STATUS_REPOS:
             summary, live_sha = _subrepo_status(REPO_ROOT / name)
             repo_summaries.append(summary)
-            rec = recorded_shas.get(name)
-            if live_sha and rec and not live_sha.startswith(rec) and not rec.startswith(live_sha):
-                stale_warnings.append(
-                    f"[STALE WARNING] {name} HEAD is {live_sha}, but docs/ground-truth-facts.md records {rec}. Re-audit before citing old findings."
-                )
+            if name in BOARD_REPOS:
+                rec = recorded_shas.get(name)
+                if live_sha and rec and not live_sha.startswith(rec) and not rec.startswith(live_sha):
+                    stale_warnings.append(
+                        f"[STALE WARNING] {name} HEAD is {live_sha}, but docs/ground-truth-facts.md records {rec}. Re-audit before citing old findings."
+                    )
 
         lines = [
             "[Float Harness Active] " + " | ".join(repo_summaries),

@@ -301,7 +301,63 @@ def print_digikey_report(res: dict) -> None:
             print(f"  * {s}")
 
 
+def _norm_val(v: str) -> str:
+    s = v.strip().lower().replace("\u2126", "").replace("\u03c9", "").replace("\u03a9", "").replace("\u00b5", "u").replace(" ", "")
+    if s in (".1uf", "0.1uf", "100nf"):
+        return "100nf"
+    return s
+
+
+def _pkg(fp: str) -> str:
+    for sz in SMD_SIZES:
+        if sz in fp:
+            return sz
+    return fp.split(":")[-1]
+
+
+def cmd_combine(args: argparse.Namespace) -> None:
+    from collections import defaultdict
+
+    buckets: dict[tuple[str, str], dict] = defaultdict(lambda: {"qty": 0, "refs": [], "dnp": 0})
+    for bom_path in args.boms:
+        label = bom_path.stem
+        with bom_path.open(encoding="utf-8", errors="replace") as f:
+            for row in csv.DictReader(f):
+                val = row.get("Value", "").strip()
+                fp = row.get("Footprint", "").strip()
+                qty = int(row.get("Qty", "0") or 0)
+                refs = row.get("Refs", row.get("Reference", "")).strip()
+                dnp = bool((row.get("DNP", "") or "").strip())
+                key = (_norm_val(val), _pkg(fp))
+                if dnp and not args.include_dnp:
+                    buckets[key]["dnp"] += qty
+                    continue
+                buckets[key]["qty"] += qty
+                buckets[key]["refs"].append(f"{label}:{refs}")
+    print(f"Combined {len(args.boms)} BOM(s) -> {len(buckets)} unique (value, package) line(s)")
+    print(f"{'Qty':>4s}  {'DNP':>3s}  {'Value':<18s}  {'Package':<24s}  Refs")
+    rows_out = []
+    for (nv, pk), info in sorted(buckets.items(), key=lambda kv: (-kv[1]["qty"], kv[0])):
+        refs_joined = "; ".join(info["refs"])
+        print(f"{info['qty']:4d}  {info['dnp']:3d}  {nv:<18s}  {pk:<24s}  {refs_joined[:80]}")
+        rows_out.append({"Qty": info["qty"], "DNP": info["dnp"], "Value": nv, "Package": pk, "Refs": refs_joined})
+    if args.out:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        with args.out.open("w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=["Qty", "DNP", "Value", "Package", "Refs"])
+            w.writeheader()
+            w.writerows(rows_out)
+        print(f"Wrote {args.out}")
+
+
 def main() -> None:
+    if len(sys.argv) > 1 and sys.argv[1] == "combine":
+        cp = argparse.ArgumentParser(description="Merge multiple KiCad BOM CSVs by normalized (value, package)")
+        cp.add_argument("boms", nargs="+", type=Path)
+        cp.add_argument("--out", type=Path, default=None)
+        cp.add_argument("--include-dnp", action="store_true")
+        cmd_combine(cp.parse_args(sys.argv[2:]))
+        return
     parser = argparse.ArgumentParser(description="Verify a DigiKey BOM CSV against a KiCad BOM CSV")
     parser.add_argument("digikey_csv", type=Path, help="Path to DigiKey Cart/BOM CSV export")
     parser.add_argument("--kicad-bom", type=Path, required=True, help="Path to KiCad BOM CSV (e.g. docs/bom-charger.csv)")

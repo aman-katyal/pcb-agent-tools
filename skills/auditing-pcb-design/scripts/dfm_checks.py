@@ -8,7 +8,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from kicad_parse import parse_pcb_footprints
-from layout_checks import extract_sexpr_blocks, parse_pcb_geometry
+from layout_checks import _pad_abs_xy, extract_sexpr_blocks, parse_pcb_geometry
 
 # JLCPCB 4-layer manufacturing thresholds (mm)
 JLCPCB_HARD_MIN_TRACE_MM = 0.10
@@ -193,15 +193,70 @@ def check_decoupling_proximity(footprints: list[dict], max_dist_mm: float = 6.5)
     for ic in footprints:
         if not re.match(r"^U\d+$", ic["ref"]):
             continue
-        ic_rails = sorted({n for n in ic.get("nets", {}).values() if n in rails})
+        ic_rails = sorted({n for n in ic["nets"].values() if n in rails})
         for rail in ic_rails:
-            matching_caps = [c for c in caps if rail in c.get("nets", {}).values()]
+            matching_caps = [c for c in caps if rail in c["nets"].values()]
             if not matching_caps:
                 continue
-            nearest = min(matching_caps, key=lambda c: math.hypot(c["x"] - ic["x"], c["y"] - ic["y"]))
+            nearest = min(matching_caps, key=lambda c: math.hypot(c["x"] - ic["x"], ic["y"] - c["y"]) if None not in (c["x"], c["y"], ic["x"], ic["y"]) else float("inf"))
+            if None in (nearest["x"], nearest["y"], ic["x"], ic["y"]):
+                raise ValueError(f"Missing footprint coordinates for {ic['ref']} or {nearest['ref']}")
             dist = math.hypot(nearest["x"] - ic["x"], nearest["y"] - ic["y"])
             if dist > max_dist_mm:
                 far.append({"ic": ic["ref"], "rail": rail, "nearest_cap": nearest["ref"], "dist_mm": round(dist, 2)})
+    return far
+
+
+def check_mlcc_edge_clearance(text: str, footprints: list[dict], min_edge_mm: float = 1.2) -> list[dict]:
+    """Flag capacitors (C*) placed closer than min_edge_mm (50 mil) to the Edge.Cuts board outline."""
+    xs: list[float] = []
+    ys: list[float] = []
+    for tag in ("gr_rect", "gr_line"):
+        for m in re.finditer(rf'\({tag}\b((?:(?!\({tag}\b).)*?)\(layer\s+"Edge\.Cuts"\)', text, re.S):
+            body = m.group(1)
+            s = re.search(r'\(start\s+([-\d.]+)\s+([-\d.]+)\)', body)
+            e = re.search(r'\(end\s+([-\d.]+)\s+([-\d.]+)\)', body)
+            if s and e:
+                xs.extend((float(s.group(1)), float(e.group(1))))
+                ys.extend((float(s.group(2)), float(e.group(2))))
+    if not xs or not ys:
+        return []
+    x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
+    findings: list[dict] = []
+    for fp in footprints:
+        if not re.match(r"^C\d+$", fp["ref"]):
+            continue
+        x, y = fp["x"], fp["y"]
+        if x is None or y is None:
+            raise ValueError(f"Missing footprint coordinates for {fp['ref']}")
+        if not (x0 <= x <= x1 and y0 <= y <= y1):
+            continue
+        edge_dist = min(x - x0, x1 - x, y - y0, y1 - y)
+        if edge_dist < min_edge_mm:
+            findings.append({"ref": fp["ref"], "edge_dist_mm": round(edge_dist, 2), "min_mm": min_edge_mm})
+    return findings
+
+
+def check_crystal_proximity(footprints: list[dict], max_dist_mm: float = 10.0) -> list[dict]:
+    """Flag crystals/oscillators (Y*) farther than max_dist_mm from their target IC (U*)."""
+    ignore_nets = {"", "GND", "AGND", "DGND", "3.3 V", "+3.3V", "5 V", "+5V", "VDD", "VCC", "VBUS", "VBAT"}
+    ics = [f for f in footprints if re.match(r"^U\d+$", f["ref"])]
+    far: list[dict] = []
+    for xtal in footprints:
+        if not re.match(r"^Y\d+$", xtal["ref"]):
+            continue
+        x_nets = {n for n in xtal["nets"].values() if n not in ignore_nets}
+        if not x_nets:
+            continue
+        targets = [ic for ic in ics if x_nets & set(ic["nets"].values())]
+        if not targets:
+            continue
+        nearest = min(targets, key=lambda ic: math.hypot(ic["x"] - xtal["x"], ic["y"] - xtal["y"]) if None not in (ic["x"], ic["y"], xtal["x"], xtal["y"]) else float("inf"))
+        if None in (nearest["x"], nearest["y"], xtal["x"], xtal["y"]):
+            raise ValueError(f"Missing footprint coordinates for {xtal['ref']} or {nearest['ref']}")
+        dist = math.hypot(nearest["x"] - xtal["x"], nearest["y"] - xtal["y"])
+        if dist > max_dist_mm:
+            far.append({"crystal": xtal["ref"], "ic": nearest["ref"], "dist_mm": round(dist, 2)})
     return far
 
 
@@ -230,33 +285,127 @@ def check_exposed_pad_paste(text: str) -> list[dict]:
     return findings
 
 
+def check_ep_thermal_vias(text: str, vias: list[dict], min_vias: int = 2) -> list[dict]:
+    """Flag U* ICs with large GND exposed thermal pads (>=2x2mm) that lack thermal vias inside the pad."""
+    gnd_vias = [v for v in vias if v.get("net") == "GND"]
+    findings: list[dict] = []
+    for blk in extract_sexpr_blocks(text, "footprint"):
+        rm = re.search(r'\(property\s+"Reference"\s+"([^"]+)"', blk)
+        am = re.search(r"\(at\s+([-\d.]+)\s+([-\d.]+)(?:\s+([-\d.]+))?\)", blk)
+        if not (rm and am) or not re.match(r"^U\d+$", rm.group(1)):
+            continue
+        ref = rm.group(1)
+        fx, fy, frot = float(am.group(1)), float(am.group(2)), float(am.group(3) or 0.0)
+        pads = extract_sexpr_blocks(blk, "pad")
+        pth_gnd_count = sum(
+            1
+            for p in pads
+            if "thru_hole" in p
+            and (m := re.search(r'\(net\s+(?:\d+\s+)?"([^"]*)"\)', p)) is not None
+            and m.group(1) == "GND"
+        )
+        for p in pads:
+            if " smd " not in p or '(net ' not in p:
+                continue
+            nm = re.search(r'\(net\s+(?:\d+\s+)?"([^"]*)"\)', p)
+            if not nm or nm.group(1) != "GND":
+                continue
+            sm = re.search(r"\(size\s+([-\d.]+)\s+([-\d.]+)\)", p)
+            pam = re.search(r"\(at\s+([-\d.]+)\s+([-\d.]+)(?:\s+([-\d.]+))?\)", p)
+            if not (sm and pam):
+                continue
+            sx, sy = float(sm.group(1)), float(sm.group(2))
+            if sx < 2.0 or sy < 2.0:
+                continue
+            px, py = float(pam.group(1)), float(pam.group(2))
+            prot = float(pam.group(3) or frot)
+            cx, cy = _pad_abs_xy(fx, fy, frot, px, py)
+            rad = math.radians(prot)
+            w_eff = abs(sx * math.cos(rad)) + abs(sy * math.sin(rad))
+            h_eff = abs(sx * math.sin(rad)) + abs(sy * math.cos(rad))
+            cnt = pth_gnd_count + sum(1 for v in gnd_vias if abs(v["x"] - cx) <= w_eff / 2.0 and abs(v["y"] - cy) <= h_eff / 2.0)
+            if cnt < min_vias:
+                findings.append({"ref": ref, "size_mm": [sx, sy], "via_count": cnt})
+                break
+    return findings
+
+
+def find_kicad_3dmodel_dirs() -> dict[str, Path]:
+    """Resolve KiCad 3D model root directories from env vars and standard Windows/Linux/macOS paths."""
+    import os
+
+    dirs: dict[str, Path] = {}
+    local_app = Path(os.environ["LOCALAPPDATA"]) if os.environ.get("LOCALAPPDATA") else None
+    generic_fallbacks = [
+        Path("/usr/share/kicad/3dmodels"),
+        Path("/usr/local/share/kicad/3dmodels"),
+        Path("/Applications/KiCad/KiCad.app/Contents/SharedSupport/3dmodels"),
+    ]
+    for ver in (10, 9, 8, 7, 6):
+        var = f"KICAD{ver}_3DMODEL_DIR"
+        candidates: list[Path] = []
+        if os.environ.get(var):
+            candidates.append(Path(os.environ[var]))
+        if os.environ.get("KICAD_3DMODEL_DIR"):
+            candidates.append(Path(os.environ["KICAD_3DMODEL_DIR"]))
+        candidates.append(Path(rf"C:\Program Files\KiCad\{ver}.0\share\kicad\3dmodels"))
+        if local_app is not None:
+            candidates.append(local_app / "Programs" / "KiCad" / f"{ver}.0" / "share" / "kicad" / "3dmodels")
+        candidates.extend(generic_fallbacks)
+        for cand in candidates:
+            if cand.is_dir():
+                dirs[var] = cand
+                break
+    return dirs
+
+
+def _parse_model_scale(model_blk: str) -> list[float] | None:
+    sm = re.search(r'\(scale\s+\(xyz\s+([-\d.E+]+)\s+([-\d.E+]+)\s+([-\d.E+]+)\s*\)\s*\)', model_blk)
+    if not sm:
+        return None
+    return [float(sm.group(1)), float(sm.group(2)), float(sm.group(3))]
+
+
 def check_3d_models(pcb_path: Path, text: str) -> dict:
-    """Verify every footprint has a 3D model and that local/KiCad model paths resolve on disk."""
-    kicad_3d = Path(r"C:\Program Files\KiCad\10.0\share\kicad\3dmodels")
+    """Verify every footprint has a 3D model, paths resolve on disk, and scales are unity (1,1,1)."""
+    model_dirs = find_kicad_3dmodel_dirs()
+    fallback_dir = next(iter(model_dirs.values()), None)
     proj_dir = pcb_path.parent.resolve()
     ok = 0
+    unverified = 0
     missing: list[str] = []
     broken: list[dict] = []
+    scaled: list[dict] = []
     for blk in extract_sexpr_blocks(text, "footprint"):
         rm = re.search(r'\(property\s+"Reference"\s+"([^"]+)"', blk)
         ref = rm.group(1) if rm else "?"
-        models = re.findall(r'\(model\s+"([^"]+)"', blk)
-        if not models:
+        model_blocks = extract_sexpr_blocks(blk, "model")
+        if not model_blocks:
             missing.append(ref)
             continue
-        for m in models:
-            if "${KICAD" in m and not kicad_3d.exists():
-                ok += 1
+        for mblk in model_blocks:
+            mm = re.match(r'\(model\s+"([^"]+)"', mblk)
+            if not mm:
                 continue
-            resolved = m
-            for ver in (10, 9, 8, 7, 6):
-                resolved = resolved.replace(f"${{KICAD{ver}_3DMODEL_DIR}}", str(kicad_3d))
+            m = mm.group(1)
+            sc = _parse_model_scale(mblk)
+            if sc is not None and any(abs(v - 1.0) > 1e-4 for v in sc):
+                scaled.append({"ref": ref, "model": m, "scale": sc})
+            var_m = re.search(r"\$\{(KICAD\d+_3DMODEL_DIR|KICAD_3DMODEL_DIR)\}", m)
+            if var_m:
+                target_dir = model_dirs.get(var_m.group(1)) or fallback_dir
+                if target_dir is None:
+                    unverified += 1
+                    continue
+                resolved = m.replace(f"${{{var_m.group(1)}}}", str(target_dir))
+            else:
+                resolved = m
             resolved = resolved.replace("${KIPRJMOD}", str(proj_dir))
             if Path(resolved).exists():
                 ok += 1
             else:
                 broken.append({"ref": ref, "model": m})
-    return {"ok": ok, "missing": sorted(missing), "broken": broken}
+    return {"ok": ok, "missing": sorted(missing), "broken": broken, "unverified": unverified, "scaled": scaled}
 
 
 def check_refdes_and_silk_hygiene(text: str) -> list[dict]:
@@ -338,6 +487,51 @@ def check_refdes_and_silk_hygiene(text: str) -> list[dict]:
     return findings
 
 
+def check_ep_thermal_vias(text: str, vias: list[dict], min_vias: int = 2) -> list[dict]:
+    """Flag U* ICs with large GND exposed thermal pads (>=2x2mm) that lack thermal vias inside the pad."""
+    gnd_vias = [v for v in vias if v.get("net") == "GND"]
+    findings: list[dict] = []
+    for blk in extract_sexpr_blocks(text, "footprint"):
+        rm = re.search(r'\(property\s+"Reference"\s+"([^"]+)"', blk)
+        am = re.search(r"\(at\s+([-\d.]+)\s+([-\d.]+)(?:\s+([-\d.]+))?\)", blk)
+        if not (rm and am) or not re.match(r"^U\d+$", rm.group(1)):
+            continue
+        ref = rm.group(1)
+        fx, fy, frot = float(am.group(1)), float(am.group(2)), float(am.group(3) or 0.0)
+        pads = extract_sexpr_blocks(blk, "pad")
+        pth_gnd_count = sum(
+            1
+            for p in pads
+            if "thru_hole" in p
+            and (m := re.search(r'\(net\s+(?:\d+\s+)?"([^"]*)"\)', p)) is not None
+            and m.group(1) == "GND"
+        )
+        for p in pads:
+            if " smd " not in p or '(net ' not in p:
+                continue
+            nm = re.search(r'\(net\s+(?:\d+\s+)?"([^"]*)"\)', p)
+            if not nm or nm.group(1) != "GND":
+                continue
+            sm = re.search(r"\(size\s+([-\d.]+)\s+([-\d.]+)\)", p)
+            pam = re.search(r"\(at\s+([-\d.]+)\s+([-\d.]+)(?:\s+([-\d.]+))?\)", p)
+            if not (sm and pam):
+                continue
+            sx, sy = float(sm.group(1)), float(sm.group(2))
+            if sx < 2.0 or sy < 2.0:
+                continue
+            px, py = float(pam.group(1)), float(pam.group(2))
+            prot = float(pam.group(3) or frot)
+            cx, cy = _pad_abs_xy(fx, fy, frot, px, py)
+            rad = math.radians(prot)
+            w_eff = abs(sx * math.cos(rad)) + abs(sy * math.sin(rad))
+            h_eff = abs(sx * math.sin(rad)) + abs(sy * math.cos(rad))
+            cnt = pth_gnd_count + sum(1 for v in gnd_vias if abs(v["x"] - cx) <= w_eff / 2.0 and abs(v["y"] - cy) <= h_eff / 2.0)
+            if cnt < min_vias:
+                findings.append({"ref": ref, "size_mm": [sx, sy], "via_count": cnt})
+                break
+    return findings
+
+
 def audit_dfm_and_dfa(pcb_path: Path, geom: dict | None = None, text: str | None = None) -> dict:
     """Run all JLCPCB 4L DFM & DFA checks on a .kicad_pcb file (reusing parsed geom if provided)."""
     raw = text if text is not None else pcb_path.read_text(encoding="utf-8", errors="ignore")
@@ -350,7 +544,10 @@ def audit_dfm_and_dfa(pcb_path: Path, geom: dict | None = None, text: str | None
         "test_points": check_test_points(fps),
         "mounting_keepout": check_mounting_hole_keepout(raw, g["segments"], g["vias"], g["smd_pads"]),
         "decoupling_proximity": check_decoupling_proximity(fps),
+        "mlcc_edge_clearance": check_mlcc_edge_clearance(raw, fps),
+        "crystal_proximity": check_crystal_proximity(fps),
         "exposed_pad_paste": check_exposed_pad_paste(raw),
+        "ep_thermal_vias": check_ep_thermal_vias(raw, g["vias"]),
         "models_3d": check_3d_models(pcb_path, raw),
         "refdes_silk_hygiene": check_refdes_and_silk_hygiene(raw),
     }

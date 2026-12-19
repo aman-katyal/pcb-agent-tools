@@ -46,12 +46,40 @@ AUDIT_DIR = AGENTS_DIR / "skills" / "auditing-pcb-design" / "scripts"
 EDIT_DIR = AGENTS_DIR / "skills" / "editing-kicad-pcb" / "scripts"
 AUDIT_BOARD = AUDIT_DIR / "audit_board.py"
 AUDIT_SUITE = AUDIT_DIR / "test_audit_suite.py"
+CLI_SUITE = AGENTS_DIR / "tests" / "test_pcb_cli.py"
 EXPORT_JLCPCB = AUDIT_DIR / "export_jlcpcb.py"
 REFILL_ZONES = AUDIT_DIR / "refill_zones.py"
 SYNC_NETLIST = EDIT_DIR / "sync_netlist.py"
 IPC_HELPERS = EDIT_DIR / "kicad_ipc_helpers.py"
+PLACEMENT_TOOLS = EDIT_DIR / "placement_tools.py"
+REPORT_TOOLS = AUDIT_DIR / "report_tools.py"
+DATASHEET_TOOL = AUDIT_DIR / "datasheet_tool.py"
+DIGIKEY_BOM = AUDIT_DIR / "verify_digikey_bom.py"
+SCH_TOOLS = EDIT_DIR / "sch_tools.py"
 AUDIT_HYGIENE = AGENTS_DIR / "hooks" / "audit_hygiene.py"
 BACKUP_DIR = AGENTS_DIR / "state" / "backups"
+KRT_DIR = Path.home() / "Documents" / "KiCad" / "10.0" / "3rdparty" / "plugins" / "KiCadRoutingTools"
+KRT_CACHE_PATH = AGENTS_DIR / "state" / "krt-release-cache.json"
+KRT_CACHE_TTL_S = 86400
+KRT_GITHUB_REPO = "drandyhaas/KiCadRoutingTools"
+KRT_REQUIRED_ROUTE_FLAGS = (
+    "--fab-tier",
+    "--escalation",
+    "--no-fix-drc-settings",
+    "--layers",
+    "--track-width",
+    "--force-reroute",
+    "--power-nets",
+    "--power-nets-widths",
+    "--ordering",
+    "--via-cost",
+    "--via-size",
+    "--via-drill",
+    "--bus",
+    "--length-match-group",
+    "--length-match-tolerance",
+    "--strict-sizes",
+)
 
 DOCS_DIR = REPO_ROOT / "docs"
 SKIP_DIRS = {".git", "__pycache__", ".pcb-devops-cache", ".history", ".rov-hooks"}
@@ -102,11 +130,17 @@ IPC_VERBS = (
     "check-via-in-pad",
     "widen-nets",
     "route",
+    "route-diff",
+    "grid-route",
     "clean-dangling",
     "layout-check",
+    "check-ref-plane",
+    "check-power-drop",
     "add-zone",
     "add-bcu-gnd-pour",
     "add-gnd-stitch-vias",
+    "add-ep-vias",
+    "strip-fcu-gnd-pour",
     "live-drc",
     "drc",
     "reload",
@@ -122,17 +156,45 @@ IPC_VERBS = (
     "edit-track",
     "add-footprint",
     "inspect-fp",
+    "inspect-silk",
+    "inspect-zones",
+    "edit-zone",
+    "check-power-pads",
+    "fanout-pads",
     "inspect-nets",
+    "check-zone-islands",
     "render-closeups",
     "simplify-traces",
+    "batch",
 )
+PLACEMENT_VERBS = (
+    "inspect-board",
+    "check-placement",
+    "render-ratsnest",
+    "score-rotation",
+    "apply-placement",
+    "diff-erc",
+    "check-models",
+    "fix-model-scales",
+)
+SCH_VERBS = (
+    "sch-inspect",
+    "sch-net",
+    "check-parity",
+    "sch-edit",
+)
+MODEL_FILE_VERBS = {"check-models", "fix-model-scales"}
 MUTATING_VERBS = {
     "widen-nets",
     "route",
+    "route-diff",
+    "grid-route",
     "clean-dangling",
     "add-zone",
     "add-bcu-gnd-pour",
     "add-gnd-stitch-vias",
+    "add-ep-vias",
+    "strip-fcu-gnd-pour",
     "refill",
     "sync-netlist",
     "swap-footprint",
@@ -145,14 +207,26 @@ MUTATING_VERBS = {
     "add-teardrops",
     "set-track-width",
     "edit-track",
+    "edit-zone",
+    "fanout-pads",
     "add-footprint",
     "simplify-traces",
+    "batch",
+    "apply-placement",
+    "fix-model-scales",
+    "sch-edit",
 }
 PCB_ARG_VERBS = {
     "route",
+    "route-diff",
+    "grid-route",
+    "check-ref-plane",
+    "check-power-drop",
     "add-zone",
     "add-bcu-gnd-pour",
     "add-gnd-stitch-vias",
+    "add-ep-vias",
+    "strip-fcu-gnd-pour",
     "refill",
     "drc",
     "verify",
@@ -169,9 +243,24 @@ PCB_ARG_VERBS = {
     "edit-track",
     "add-footprint",
     "inspect-fp",
+    "inspect-silk",
+    "inspect-zones",
+    "edit-zone",
+    "check-power-pads",
+    "fanout-pads",
     "inspect-nets",
+    "check-zone-islands",
+    "check-parity",
     "render-closeups",
     "simplify-traces",
+    "batch",
+    "inspect-board",
+    "check-placement",
+    "render-ratsnest",
+    "score-rotation",
+    "apply-placement",
+    "check-models",
+    "fix-model-scales",
 }
 BOARD_DIR_VERBS = {"live-drc"}
 NO_ARG_VERBS = {"status", "free-grid", "check-via-in-pad", "widen-nets", "clean-dangling", "layout-check", "reload"}
@@ -271,6 +360,78 @@ def iter_files(root: Path):
 # --------------------------------------------------------------------------
 
 
+def _parse_semver(ver: str) -> tuple[int, ...]:
+    nums = re.findall(r"\d+", ver.lstrip("vV"))
+    return tuple(int(n) for n in nums) if nums else (0,)
+
+
+def _read_krt_cache(max_age_s: int = KRT_CACHE_TTL_S) -> dict | None:
+    import time
+
+    if not KRT_CACHE_PATH.is_file():
+        return None
+    try:
+        data = json.loads(KRT_CACHE_PATH.read_text(encoding="utf-8"))
+        if time.time() - float(data.get("checked_at", 0)) < max_age_s and data.get("version"):
+            return data
+    except (OSError, ValueError, TypeError):
+        return None
+    return None
+
+
+def _write_krt_cache(tag_name: str, version: str) -> None:
+    import time
+
+    KRT_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    payload = {"tag_name": tag_name, "version": version, "checked_at": time.time()}
+    KRT_CACHE_PATH.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+
+def _fetch_krt_release(tag: str | None = None, timeout: int = 10) -> dict:
+    import urllib.request
+
+    if tag:
+        norm_tag = tag if tag.startswith("v") else f"v{tag}"
+        url = f"https://api.github.com/repos/{KRT_GITHUB_REPO}/releases/tags/{norm_tag}"
+    else:
+        url = f"https://api.github.com/repos/{KRT_GITHUB_REPO}/releases/latest"
+    req = urllib.request.Request(
+        url,
+        headers={"Accept": "application/vnd.github+json", "User-Agent": "x19-float-pcb.py"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _check_krt_version(run: CheckRun) -> None:
+    ver_file = KRT_DIR / "VERSION"
+    if not ver_file.is_file():
+        run.warn(f"KiCadRoutingTools VERSION missing at {ver_file}; run `pcb.py update-router --apply`")
+        return
+    local_ver = ver_file.read_text(encoding="utf-8", errors="replace").strip().lstrip("vV")
+    cached = _read_krt_cache()
+    if cached is not None:
+        latest_ver = str(cached["version"]).lstrip("vV")
+    else:
+        try:
+            release = _fetch_krt_release(tag=None, timeout=5)
+            tag_name = str(release.get("tag_name") or "").strip()
+            latest_ver = tag_name.lstrip("vV")
+            if not latest_ver:
+                raise ValueError("missing tag_name in GitHub release response")
+            _write_krt_cache(tag_name, latest_ver)
+        except Exception as exc:
+            run.warn(f"KiCadRoutingTools: {local_ver} (release check offline/failed: {exc})")
+            return
+
+    if _parse_semver(local_ver) < _parse_semver(latest_ver):
+        run.warn(f"KiCadRoutingTools {local_ver} < {latest_ver}; run `pcb.py update-router --apply`")
+    elif _parse_semver(local_ver) == _parse_semver(latest_ver):
+        run.ok(f"KiCadRoutingTools: {local_ver} (latest)")
+    else:
+        run.ok(f"KiCadRoutingTools: {local_ver} (ahead of {latest_ver})")
+
+
 def build_check_run() -> CheckRun:
     run = CheckRun()
 
@@ -335,6 +496,8 @@ def build_check_run() -> CheckRun:
         run.warn(f"{len(duplicates)} stale '* (1).*' duplicate(s); delete them instead of editing them ({preview})")
     else:
         run.ok("no stale '* (1).*' duplicates")
+
+    _check_krt_version(run)
 
     return run
 
@@ -496,14 +659,15 @@ def resolve_target(verb: str, extras: list[str]) -> list[str]:
             raise SystemExit(f"ERROR: '{verb}' operates on the live KiCad GUI (omit board key '{extras[0]}').")
         return extras
     if verb in PCB_ARG_VERBS:
+        suffixes = (".kicad_pcb", ".kicad_mod") if verb in MODEL_FILE_VERBS else (".kicad_pcb",)
         if extras and extras[0] in BOARDS:
             extras[0] = str(board_pcb(BOARDS[extras[0]]))
-        elif not extras or extras[0].startswith("-"):
+        elif not extras or (extras[0] not in ("-h", "--help") and not extras[0].endswith(suffixes)):
             extras.insert(0, str(board_pcb(BOARDS["float"])))
     elif verb in BOARD_DIR_VERBS:
         if extras and extras[0] in BOARDS:
             extras[0] = str(BOARDS[extras[0]].repo)
-        elif not extras or extras[0].startswith("-"):
+        elif not extras or (extras[0] not in ("-h", "--help") and not Path(extras[0]).is_dir()):
             extras.insert(0, str(BOARDS["float"].repo))
     return extras
 
@@ -515,10 +679,27 @@ def backup_pcb(pcb: Path) -> Path | None:
     import datetime as _dt
 
     stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-    base = pcb.name.removesuffix(".kicad_pcb")
-    target = BACKUP_DIR / f"{base}-{stamp}.kicad_pcb"
+    suffix = pcb.suffix or ".kicad_pcb"
+    base = pcb.name.removesuffix(suffix)
+    target = BACKUP_DIR / f"{base}-{stamp}{suffix}"
     shutil.copy2(pcb, target)
+    _prune_backups(base, keep=15, suffix=suffix)
     return target
+
+
+def _prune_backups(base: str, keep: int = 15, suffix: str = ".kicad_pcb") -> int:
+    if not BACKUP_DIR.is_dir():
+        return 0
+    files = sorted(
+        BACKUP_DIR.glob(f"{base}-*{suffix}"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    removed = 0
+    for old in files[keep:]:
+        old.unlink(missing_ok=True)
+        removed += 1
+    return removed
 
 
 def _run_fast_verify(pcb_path: Path) -> int:
@@ -566,10 +747,34 @@ def _run_post_edit_check(pcb_path: Path) -> None:
 
     lq = layout_checks.audit_layout_quality(pcb_path)
     print(f"[post-edit] {layout_checks.format_geometry_summary(lq)}")
+    for item in lq.get("acute_angles", [])[:5]:
+        print(f"  * WARN acute_angle: {item['net']} on {item['layer']} @ ({item['x']},{item['y']}) ({item['angle_deg']} deg)")
+    for item in lq.get("right_angles", [])[:5]:
+        print(f"  * WARN right_angle: {item['net']} on {item['layer']} @ ({item['x']},{item['y']})")
+    for item in lq.get("non_octilinear", [])[:5]:
+        print(f"  * WARN off_45: {item['net']} on {item['layer']} @ ({item['x']},{item['y']}) dev={item['dev_deg']} deg")
     for item in lq.get("padless_pour_artifacts", [])[:5]:
         print(f"  * WARN padless pour artifact: {item['net']} on {item['layers']} @ ({item['x']},{item['y']}) segs={item['segments']} vias={item['vias']}")
     for item in lq.get("overlapping_blob_traces", [])[:5]:
         print(f"  * WARN {item['kind']}: {item['net']} on {item['layer']} @ ({item['x']},{item['y']})")
+
+
+def detect_live_gui_pcb() -> Path | None:
+    """Match the open KiCad GUI board filename to a configured project PCB, or None if unreachable."""
+    try:
+        from kipy import KiCad
+
+        name = KiCad(timeout_ms=400).get_board().name
+    except Exception:
+        return None
+    if not name:
+        return None
+    base = Path(name).name
+    for board in BOARDS.values():
+        cand = board_pcb(board)
+        if cand.name == base:
+            return cand
+    return None
 
 
 def cmd_edit(args: argparse.Namespace) -> int:
@@ -587,6 +792,10 @@ def cmd_edit(args: argparse.Namespace) -> int:
 
     if verb in IPC_VERBS:
         base = [sys.executable, str(IPC_HELPERS), verb]
+    elif verb in PLACEMENT_VERBS:
+        base = [sys.executable, str(PLACEMENT_TOOLS), verb]
+    elif verb in SCH_VERBS:
+        base = [sys.executable, str(SCH_TOOLS), verb]
     elif verb == "sync-netlist":
         base = [sys.executable, str(SYNC_NETLIST)]
     else:
@@ -613,13 +822,17 @@ def cmd_edit(args: argparse.Namespace) -> int:
                 print("[plan] add --backup to snapshot the board before writing")
             return 0
         if backup:
-            pcb = pcb_target if pcb_target is not None else Path(resolve_target("drc", ["float"])[0])
-            snapshot = backup_pcb(pcb)
+            if verb == "sch-edit" and extras and Path(extras[0]).suffix == ".kicad_sch":
+                target = Path(extras[0])
+            else:
+                target = pcb_target if pcb_target is not None else (detect_live_gui_pcb() or Path(resolve_target("drc", ["float"])[0]))
+            snapshot = backup_pcb(target)
             if snapshot:
                 print(f"[backup] {snapshot.relative_to(REPO_ROOT).as_posix()}")
 
     result = subprocess.run(command, cwd=REPO_ROOT)
-    if result.returncode == 0 and is_mutating and apply and pcb_target is not None and not skip_verify:
+    wrote_separate_out = verb in ("apply-placement", "fix-model-scales") and "--out" in extras
+    if result.returncode == 0 and is_mutating and apply and pcb_target is not None and not skip_verify and not wrote_separate_out:
         _run_post_edit_check(pcb_target)
     return result.returncode
 
@@ -685,16 +898,183 @@ def cmd_clean(args: argparse.Namespace) -> int:
 
 
 # --------------------------------------------------------------------------
+# update-router
+# --------------------------------------------------------------------------
+
+
+def _download_file(url: str, dst: Path, timeout: int = 60) -> None:
+    import urllib.request
+
+    req = urllib.request.Request(url, headers={"User-Agent": "x19-float-pcb.py"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp, dst.open("wb") as out:
+        shutil.copyfileobj(resp, out)
+
+
+def _smoke_test_krt(krt_dir: Path) -> tuple[bool, str]:
+    kicad_cli = find_kicad_cli(required=False)
+    if not kicad_cli:
+        return False, "kicad-cli not found for KiCad bundled Python smoke-test"
+    kicad_py = str(Path(kicad_cli).parent / "python.exe")
+    rust_dir = str(krt_dir / "rust_router")
+    imp_res = subprocess.run(
+        [kicad_py, "-c", f"import sys; sys.path.insert(0, {rust_dir!r}); import grid_router"],
+        capture_output=True,
+        text=True,
+    )
+    if imp_res.returncode != 0:
+        return False, f"grid_router import failed: {(imp_res.stderr or imp_res.stdout).strip()}"
+
+    route_py = krt_dir / "py_router" / "route.py"
+    help_res = subprocess.run(
+        [kicad_py, str(route_py), "--help"],
+        capture_output=True,
+        text=True,
+    )
+    if help_res.returncode != 0:
+        return False, f"route.py --help failed ({help_res.returncode}): {(help_res.stderr or help_res.stdout).strip()}"
+    help_text = help_res.stdout or ""
+    missing = [flag for flag in KRT_REQUIRED_ROUTE_FLAGS if flag not in help_text]
+    if missing:
+        return False, f"route.py --help missing required flag(s): {', '.join(missing)}"
+    return True, ""
+
+
+def _restore_krt_backup(backup_path: Path | None) -> None:
+    if KRT_DIR.exists():
+        shutil.rmtree(KRT_DIR, ignore_errors=True)
+    if backup_path is not None and backup_path.exists():
+        shutil.move(str(backup_path), str(KRT_DIR))
+
+
+def cmd_update_router(args: argparse.Namespace) -> int:
+    import datetime as _dt
+    import tempfile
+    import zipfile
+
+    ver_file = KRT_DIR / "VERSION"
+    old_ver = ver_file.read_text(encoding="utf-8", errors="replace").strip().lstrip("vV") if ver_file.is_file() else "none"
+    try:
+        release = _fetch_krt_release(tag=args.tag)
+    except Exception as exc:
+        print(f"[update-router] ERROR querying GitHub release: {exc}", file=sys.stderr)
+        return 1
+
+    tag_name = str(release.get("tag_name") or "").strip()
+    new_ver = tag_name.lstrip("vV")
+    if not new_ver:
+        print("[update-router] ERROR: release metadata missing tag_name", file=sys.stderr)
+        return 1
+
+    if old_ver == new_ver and not args.force:
+        print(f"[update-router] KiCadRoutingTools {old_ver} is already up to date ({tag_name})")
+        _write_krt_cache(tag_name, new_ver)
+        return 0
+
+    if not args.apply:
+        print(f"[plan] KiCadRoutingTools {old_ver} -> {new_ver} ({tag_name}) at {KRT_DIR}")
+        print("[plan] re-run with --apply to stage, backup, swap, and smoke-test")
+        return 0
+
+    zip_url = release.get("zipball_url") or f"https://github.com/{KRT_GITHUB_REPO}/archive/refs/tags/{tag_name}.zip"
+    pyd_url = None
+    for asset in release.get("assets") or []:
+        if asset.get("name") == "grid_router-windows-x86_64.pyd" and asset.get("browser_download_url"):
+            pyd_url = str(asset["browser_download_url"])
+            break
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        archive_path = tmp_dir / "krt.zip"
+        try:
+            _download_file(zip_url, archive_path)
+            extract_dir = tmp_dir / "extracted"
+            with zipfile.ZipFile(archive_path) as zf:
+                zf.extractall(extract_dir)
+        except Exception as exc:
+            print(f"[update-router] ERROR staging release archive: {exc}", file=sys.stderr)
+            return 1
+
+        route_candidates = list(extract_dir.rglob("py_router/route.py"))
+        if not route_candidates:
+            print("[update-router] ERROR: release archive missing py_router/route.py", file=sys.stderr)
+            return 1
+        staged_root = route_candidates[0].parents[1]
+        (staged_root / "rust_router").mkdir(parents=True, exist_ok=True)
+        dst_pyd = staged_root / "rust_router" / "grid_router.pyd"
+        if pyd_url:
+            try:
+                _download_file(pyd_url, dst_pyd)
+            except Exception as exc:
+                print(f"[update-router] ERROR downloading {pyd_url}: {exc}", file=sys.stderr)
+                return 1
+        elif (staged_root / "build_router.py").is_file():
+            res = subprocess.run([sys.executable, str(staged_root / "build_router.py"), "--tag", tag_name], cwd=staged_root)
+            if res.returncode != 0 or not dst_pyd.is_file():
+                print("[update-router] ERROR: failed to obtain rust_router/grid_router.pyd", file=sys.stderr)
+                return 1
+        else:
+            print("[update-router] ERROR: no grid_router-windows-x86_64.pyd release asset found", file=sys.stderr)
+            return 1
+
+        if not (staged_root / "VERSION").is_file():
+            (staged_root / "VERSION").write_text(new_ver + "\n", encoding="utf-8")
+
+        backup_path: Path | None = None
+        if KRT_DIR.exists():
+            BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+            stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+            backup_path = BACKUP_DIR / f"KiCadRoutingTools-{old_ver}-{stamp}"
+            try:
+                shutil.move(str(KRT_DIR), str(backup_path))
+            except PermissionError as exc:
+                print(
+                    f"[update-router] ERROR moving {KRT_DIR} (is KiCad GUI holding grid_router.pyd open?): {exc}",
+                    file=sys.stderr,
+                )
+                return 1
+        else:
+            KRT_DIR.parent.mkdir(parents=True, exist_ok=True)
+
+        try:
+            shutil.move(str(staged_root), str(KRT_DIR))
+        except Exception as exc:
+            _restore_krt_backup(backup_path)
+            print(f"[update-router] ERROR installing staged KiCadRoutingTools ({exc}); restored backup", file=sys.stderr)
+            return 1
+
+        ok, detail = _smoke_test_krt(KRT_DIR)
+        if not ok:
+            _restore_krt_backup(backup_path)
+            print(f"[update-router] ERROR smoke-test failed ({detail}); rolled back to {old_ver}", file=sys.stderr)
+            return 1
+
+    _write_krt_cache(tag_name, new_ver)
+    print(f"[update-router] updated KiCadRoutingTools {old_ver} -> {new_ver} (smoke-test OK)")
+    return 0
+
+
+# --------------------------------------------------------------------------
 # test
 # --------------------------------------------------------------------------
 
 
 def cmd_test(args: argparse.Namespace) -> int:
-    command = [sys.executable, str(AUDIT_SUITE), *args.rest]
-    if not any(item in ("-v", "--verbose") for item in args.rest):
-        command.append("-v")
-    print(f"[test] {' '.join(command[1:])}")
-    return subprocess.run(command, cwd=REPO_ROOT).returncode
+    rest = list(args.rest)
+    if not any(item in ("-v", "--verbose") for item in rest):
+        rest.append("-v")
+    if any(item.endswith(".py") for item in args.rest):
+        suites = [Path(item) for item in args.rest if item.endswith(".py")]
+        rest = [item for item in rest if not item.endswith(".py")]
+    else:
+        suites = [AUDIT_SUITE, CLI_SUITE]
+    rc = 0
+    for suite in suites:
+        command = [sys.executable, str(suite), *rest]
+        print(f"[test] {' '.join(command[1:])}")
+        res = subprocess.run(command, cwd=REPO_ROOT)
+        if res.returncode != 0:
+            rc = res.returncode
+    return rc
 
 
 # --------------------------------------------------------------------------
@@ -710,6 +1090,26 @@ def add_board_arguments(parser: argparse.ArgumentParser) -> None:
         default=[*BOARDS],
         help="Board key(s) to operate on (default: both)",
     )
+
+
+def cmd_query(args: argparse.Namespace) -> int:
+    kind = args.kind
+    extras = list(args.rest)
+    if extras and extras[0] in BOARDS:
+        board = BOARDS[extras[0]]
+        extras[0] = str(board.drc_report if kind == "drc" else board.erc_report)
+    elif not extras or (extras[0] not in ("-h", "--help") and not extras[0].endswith(".json")):
+        board = BOARDS["float"]
+        extras.insert(0, str(board.drc_report if kind == "drc" else board.erc_report))
+    return subprocess.run([sys.executable, str(REPORT_TOOLS), kind, *extras], cwd=REPO_ROOT).returncode
+
+
+def cmd_datasheet(args: argparse.Namespace) -> int:
+    return subprocess.run([sys.executable, str(DATASHEET_TOOL), *args.rest], cwd=REPO_ROOT).returncode
+
+
+def cmd_bom(args: argparse.Namespace) -> int:
+    return subprocess.run([sys.executable, str(DIGIKEY_BOM), *args.rest], cwd=REPO_ROOT).returncode
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -734,9 +1134,22 @@ def build_parser() -> argparse.ArgumentParser:
     audit.set_defaults(func=cmd_audit, peer=True)
 
     edit = sub.add_parser("edit", help="Guarded wrapper around the live KiCad IPC helpers")
-    edit.add_argument("verb", choices=[*IPC_VERBS, "refill", "verify", "sync-netlist"])
+    edit.add_argument("verb", choices=[*IPC_VERBS, *PLACEMENT_VERBS, *SCH_VERBS, "refill", "verify", "sync-netlist"])
     edit.add_argument("rest", nargs=argparse.REMAINDER, help="Arguments forwarded to the helper (--apply/--backup stripped)")
     edit.set_defaults(func=cmd_edit)
+
+    query = sub.add_parser("query", help="Filter existing DRC/ERC JSON reports without launching KiCad")
+    query.add_argument("kind", choices=["drc", "erc"])
+    query.add_argument("rest", nargs=argparse.REMAINDER)
+    query.set_defaults(func=cmd_query)
+
+    ds = sub.add_parser("datasheet", help="Fetch, inspect, extract (fitz/pypdf/pdftotext), or search datasheets")
+    ds.add_argument("rest", nargs=argparse.REMAINDER)
+    ds.set_defaults(func=cmd_datasheet)
+
+    bom = sub.add_parser("bom", help="Verify DigiKey CSV against KiCad BOM or combine multi-board BOM CSVs")
+    bom.add_argument("rest", nargs=argparse.REMAINDER)
+    bom.set_defaults(func=cmd_bom)
 
     clean = sub.add_parser("clean", help="Remove stale '* (1).*' duplicates and temp-freerouting files")
     clean.add_argument("--apply", action="store_true", help="Actually delete the files (default: dry-run plan)")
@@ -750,6 +1163,12 @@ def build_parser() -> argparse.ArgumentParser:
     test = sub.add_parser("test", help="Run the audit regression wall")
     test.add_argument("rest", nargs=argparse.REMAINDER, help="Arguments forwarded to unittest")
     test.set_defaults(func=cmd_test)
+
+    upd = sub.add_parser("update-router", help="Update external KiCadRoutingTools plugin with smoke-test & rollback")
+    upd.add_argument("--apply", action="store_true", help="Actually install the update (default: dry-run plan)")
+    upd.add_argument("--tag", default=None, help="Optional release tag (e.g. v0.24.18; default: latest)")
+    upd.add_argument("--force", action="store_true", help="Reinstall even if local VERSION already matches")
+    upd.set_defaults(func=cmd_update_router)
 
     return parser
 

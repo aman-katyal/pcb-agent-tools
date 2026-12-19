@@ -245,6 +245,43 @@ def cmd_widen_nets(args: argparse.Namespace) -> None:
         print("Safe DRC check: 0 colliding segments.")
 
 
+def cmd_grid_route(args: argparse.Namespace) -> None:
+    """Route a point-to-point octilinear 45-deg trace using grid_router.py (pcbnew)."""
+    pcb = Path(args.pcb).resolve()
+    if not pcb.is_file():
+        sys.exit(f"ERROR: PCB file not found: {pcb}")
+    grid_py = Path(__file__).resolve().parent / "grid_router.py"
+    kicad_py = str(Path(find_kicad_cli()).parent / "python.exe")
+    out_pcb = Path(args.out).resolve() if args.out else pcb
+    before = net_copper_stats(pcb, [args.net])
+    cmd = [
+        kicad_py, str(grid_py), str(pcb),
+        "--net", args.net,
+        "--from", str(args.src[0]), str(args.src[1]),
+        "--to", str(args.dst[0]), str(args.dst[1]),
+        "--start-layers", *args.start_layers,
+        "--goal-layers", *args.goal_layers,
+        "--grid", str(args.grid),
+        "--margin", str(args.margin),
+        "--bcu-penalty", str(args.bcu_penalty),
+        "--out", str(out_pcb),
+    ]
+    if args.bbox is not None:
+        cmd.extend(["--bbox", *[str(v) for v in args.bbox]])
+    if args.width is not None:
+        cmd.extend(["--width", str(args.width)])
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.stdout.strip():
+        print(res.stdout.strip())
+    if res.returncode != 0:
+        if res.stderr.strip():
+            print(res.stderr.strip(), file=sys.stderr)
+        sys.exit(res.returncode)
+    print_net_delta(before, net_copper_stats(out_pcb, [args.net]))
+    if args.reload and out_pcb == pcb:
+        _reload_gui()
+
+
 def cmd_clean_dangling(args: argparse.Namespace) -> None:
     b = KiCad().get_board()
     pcb_path = Path(b.document.project.path) / b.name
@@ -284,30 +321,90 @@ def cmd_layout_check(_args: argparse.Namespace) -> None:
     b = KiCad().get_board()
     tracks = b.get_tracks()
     vias = b.get_vias()
-    fps = {f.reference_field.text.value: f for f in b.get_footprints()}
+    fps = b.get_footprints()
+
+    net_segs: dict[str, list] = defaultdict(list)
+    for t in tracks:
+        if t.net and t.net.name:
+            net_segs[t.net.name].append(t)
 
     def net_stats(net_name: str) -> tuple[float, list[float], int]:
-        segs = [t for t in tracks if t.net and t.net.name == net_name]
+        segs = net_segs.get(net_name, [])
         tot = sum(math.hypot(t.end.x - t.start.x, t.end.y - t.start.y) / 1e6 for t in segs)
         ws = sorted({round(t.width / 1e6, 3) for t in segs})
         vc = sum(1 for v in vias if v.net and v.net.name == net_name)
         return tot, ws, vc
 
-    dp_l, dp_w, dp_v = net_stats("Net-(J6-DP1)")
-    dn_l, dn_w, dn_v = net_stats("Net-(J6-DN1)")
-    print(f"USB DP1/DN1: DP1={dp_l:.2f}mm (vias={dp_v}, w={dp_w}) | DN1={dn_l:.2f}mm (vias={dn_v}, w={dn_w}) | skew={abs(dp_l - dn_l):.2f}mm")
+    # Auto-detect differential pairs (e.g. DP/DN, D+/D-, _P/_N).
+    pair_groups: dict[str, dict[str, str]] = defaultdict(dict)
+    for name in sorted(net_segs):
+        m = re.match(r"^(.*?)(DP|DN|D\+|D-|_P|_N)(\d*\)?)$", name)
+        if not m:
+            continue
+        stem = f"{m.group(1)}*{m.group(3)}"
+        pol = "P" if m.group(2) in ("DP", "D+", "_P") else "N"
+        pair_groups[stem][pol] = name
+    for stem, sides in sorted(pair_groups.items()):
+        if "P" in sides and "N" in sides:
+            pl, pw, pv = net_stats(sides["P"])
+            nl, nw, nv = net_stats(sides["N"])
+            print(
+                f"DiffPair {stem}: P={sides['P']} ({pl:.2f}mm, vias={pv}, w={pw}) | "
+                f"N={sides['N']} ({nl:.2f}mm, vias={nv}, w={nw}) | skew={abs(pl - nl):.2f}mm"
+            )
 
-    for nm in ("Net-(U7-VIN2)", "Net-(U5-SW)", "/PWR/12 V High", "12 V", "5 V"):
-        l, ws, _ = net_stats(nm)
-        if ws:
-            print(f"Power {nm:16s}: len={l:5.1f}mm min_w={min(ws):.2f}mm max_w={max(ws):.2f}mm")
+    # Auto-detect power / high-width rails from live track geometry.
+    power_pat = re.compile(r"(?:^|/|\b)(?:VBUS|VBAT|\+?\d+(?:\.\d+)?\s*V|VIN\d*|SW\d*|.*(?:\b12\s*V|\b5\s*V|\b3\.3\s*V|PWR\s*BUS).*)(?:$|/|\b)", re.IGNORECASE)
+    pwr_rows = []
+    for nm in sorted(net_segs):
+        if nm == "GND":
+            continue
+        length, ws, vc = net_stats(nm)
+        if ws and (max(ws) >= 0.4 or power_pat.search(nm)):
+            pwr_rows.append((length, nm, min(ws), max(ws), vc))
+    for length, nm, min_w, max_w, vc in sorted(pwr_rows, reverse=True)[:10]:
+        print(f"Power {nm:20s}: len={length:6.1f}mm w=[{min_w:.2f}..{max_w:.2f}]mm vias={vc}")
 
-    pairs = [("U5", "C15"), ("U5", "C18"), ("U5", "L1"), ("U9", "C14"), ("U12", "C1"), ("U6", "C12"), ("U2", "C23")]
-    dists = [
-        f"{a}->{c}={math.hypot(fps[a].position.x - fps[c].position.x, fps[a].position.y - fps[c].position.y)/1e6:.1f}mm"
-        for a, c in pairs if a in fps and c in fps
-    ]
-    print("Distances:", " | ".join(dists))
+    # Run deterministic layout & decoupling summary when the on-disk PCB is resolved.
+    pcb_path: Path | None = None
+    try:
+        cand = Path(b.document.project.path) / b.name
+        if cand.is_file():
+            pcb_path = cand
+    except Exception:
+        pass
+    if pcb_path is None and b.name:
+        matches = list(Path.cwd().glob(f"*/{Path(b.name).name}"))
+        if matches:
+            pcb_path = matches[0]
+    audit_scripts = Path(__file__).resolve().parents[2] / "auditing-pcb-design" / "scripts"
+    if pcb_path is not None and audit_scripts.is_dir():
+        if str(audit_scripts) not in sys.path:
+            sys.path.insert(0, str(audit_scripts))
+        import dfm_checks  # noqa: E402
+        import kicad_parse  # noqa: E402
+        import layout_checks  # noqa: E402
+
+        lq = layout_checks.audit_layout_quality(pcb_path)
+        geom = lq.pop("_geom", None)
+        print(f"Geometry ({pcb_path.name}): {layout_checks.format_geometry_summary(lq)}")
+        if geom:
+            parsed_fps = kicad_parse.parse_pcb_footprints(pcb_path)
+            far = dfm_checks.check_decoupling_proximity(parsed_fps)
+            edge_caps = dfm_checks.check_mlcc_edge_clearance(pcb_path.read_text(encoding="utf-8", errors="ignore"), parsed_fps)
+            far_xtals = dfm_checks.check_crystal_proximity(parsed_fps)
+            print(f"Footprints={len(fps)} | Far decoupling (>6.5mm): {len(far)} | Edge MLCC (<1.2mm): {len(edge_caps)} | Far crystals (>10mm): {len(far_xtals)}")
+
+    if pcb_path is not None:
+        ref_script = Path.home() / "Documents" / "KiCad" / "10.0" / "3rdparty" / "plugins" / "KiCadRoutingTools" / "py_tools" / "check_reference_plane.py"
+        if ref_script.is_file():
+            kicad_py = str(Path(find_kicad_cli()).parent / "python.exe")
+            res = subprocess.run([kicad_py, str(ref_script), str(pcb_path)], capture_output=True, text=True)
+            for line in res.stdout.splitlines():
+                if line.startswith("Reference planes:"):
+                    print(line)
+                    break
+
     cmd_check_via_in_pad(argparse.Namespace(tol_mm=0.35))
 
 
@@ -318,12 +415,14 @@ def build_route_command(args: argparse.Namespace, kicad_py: str, route_py: Path,
     unit-testable without spawning the router.
     """
     layers = getattr(args, "layers", None) or ["F.Cu", "B.Cu"]
+    fab_tier = getattr(args, "fab_tier", None) or "standard"
+    escalation = getattr(args, "escalation", None) or "off"
     cmd = [
         kicad_py, str(route_py), str(in_pcb),
         "--output", str(out_pcb),
         "--layers", *layers,
-        "--fab-tier", "standard",
-        "--escalation", "off",
+        "--fab-tier", fab_tier,
+        "--escalation", escalation,
         "--no-fix-drc-settings",
         "--nets", *args.nets,
     ]
@@ -339,8 +438,8 @@ def build_route_command(args: argparse.Namespace, kicad_py: str, route_py: Path,
         cmd.extend(["--power-nets-widths", *[str(w) for w in args.power_nets_widths]])
     if args.ordering:
         cmd.extend(["--ordering", args.ordering])
-    if args.via_cost is not None:
-        cmd.extend(["--via-cost", str(args.via_cost)])
+    via_cost = 150 if args.via_cost is None else args.via_cost
+    cmd.extend(["--via-cost", str(via_cost)])
     if args.via_size is not None:
         cmd.extend(["--via-size", str(args.via_size)])
     if args.via_drill is not None:
@@ -351,25 +450,66 @@ def build_route_command(args: argparse.Namespace, kicad_py: str, route_py: Path,
         cmd.extend(["--length-match-group", *group])
     if args.length_match_tolerance is not None:
         cmd.extend(["--length-match-tolerance", str(args.length_match_tolerance)])
+    if getattr(args, "strict_sizes", False):
+        cmd.append("--strict-sizes")
     return cmd
 
 
-def cmd_route(args: argparse.Namespace) -> None:
+def build_route_diff_command(
+    args: argparse.Namespace, kicad_py: str, route_diff_py: Path, in_pcb: Path, out_pcb: Path
+) -> list[str]:
+    """Assemble the route_diff.py argv from wrapper options."""
+    layers = getattr(args, "layers", None) or ["F.Cu", "B.Cu"]
+    fab_tier = getattr(args, "fab_tier", None) or "standard"
+    escalation = getattr(args, "escalation", None) or "off"
+    cmd = [
+        kicad_py, str(route_diff_py), str(in_pcb),
+        "--output", str(out_pcb),
+        "--layers", *layers,
+        "--fab-tier", fab_tier,
+        "--escalation", escalation,
+        "--no-fix-drc-settings",
+        "--nets", *args.nets,
+    ]
+    if args.track_width is not None:
+        cmd.extend(["--track-width", str(args.track_width)])
+    if getattr(args, "diff_pair_gap", None) is not None:
+        cmd.extend(["--diff-pair-gap", str(args.diff_pair_gap)])
+    if getattr(args, "impedance", None) is not None:
+        cmd.extend(["--impedance", str(args.impedance)])
+    if args.force_reroute:
+        cmd.append("--force-reroute")
+    if args.ordering:
+        cmd.extend(["--ordering", args.ordering])
+    via_cost = 150 if args.via_cost is None else args.via_cost
+    cmd.extend(["--via-cost", str(via_cost)])
+    if args.via_size is not None:
+        cmd.extend(["--via-size", str(args.via_size)])
+    if args.via_drill is not None:
+        cmd.extend(["--via-drill", str(args.via_drill)])
+    if getattr(args, "strict_sizes", False):
+        cmd.append("--strict-sizes")
+    return cmd
+
+
+def _run_krt_router(args: argparse.Namespace, script_name: str, cmd_builder) -> None:
+    if "*" in args.nets:
+        sys.exit("ERROR: --nets '*' is disallowed (matches GND and hangs router); pass explicit non-GND net names in <=15-net batches.")
     kicad_py = str(Path(find_kicad_cli()).parent / "python.exe")
-    route_py = Path.home() / "Documents" / "KiCad" / "10.0" / "3rdparty" / "plugins" / "KiCadRoutingTools" / "py_router" / "route.py"
-    if not route_py.exists():
-        sys.exit(f"ERROR: KiCadRoutingTools not found at {route_py}")
+    script_py = Path.home() / "Documents" / "KiCad" / "10.0" / "3rdparty" / "plugins" / "KiCadRoutingTools" / "py_router" / script_name
+    if not script_py.exists():
+        sys.exit(f"ERROR: KiCadRoutingTools not found at {script_py}")
 
     in_pcb = Path(args.pcb).resolve()
     out_pcb = Path(args.out).resolve() if args.out else in_pcb
     before = net_copper_stats(in_pcb, args.nets)
-    cmd = build_route_command(args, kicad_py, route_py, in_pcb, out_pcb)
+    cmd = cmd_builder(args, kicad_py, script_py, in_pcb, out_pcb)
 
-    timeout_s = args.timeout if args.timeout is not None else (45 if args.out else None)
+    timeout_s = args.timeout if args.timeout is not None else (45 if args.out else 300)
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s)
     except subprocess.TimeoutExpired:
-        sys.exit(f"ERROR: route.py timed out after {timeout_s}s")
+        sys.exit(f"ERROR: {script_name} timed out after {timeout_s}s")
     for line in res.stdout.splitlines():
         if line.startswith(("JSON_IMPROVEMENT_GATE:", "JSON_SUMMARY_MIN:", "VIA_IN_PAD_JSON:", "EXIT=")):
             print(line)
@@ -378,7 +518,7 @@ def cmd_route(args: argparse.Namespace) -> None:
     if res.stderr.strip():
         print(f"router stderr: {res.stderr.strip()}")
     if res.returncode != 0:
-        sys.exit(res.stderr.strip() or f"ERROR: route.py exited {res.returncode}")
+        sys.exit(res.stderr.strip() or f"ERROR: {script_name} exited {res.returncode}")
 
     print_net_delta(before, net_copper_stats(out_pcb, args.nets))
 
@@ -390,6 +530,52 @@ def cmd_route(args: argparse.Namespace) -> None:
             _reload_gui()
         else:
             print(f"Note: GUI reload skipped (wrote {out_pcb.name}, source board unchanged).")
+
+
+def cmd_route(args: argparse.Namespace) -> None:
+    _run_krt_router(args, "route.py", build_route_command)
+
+
+def cmd_route_diff(args: argparse.Namespace) -> None:
+    _run_krt_router(args, "route_diff.py", build_route_diff_command)
+
+
+def _run_krt_tool(script_name: str, tool_args: list[str]) -> None:
+    kicad_py = str(Path(find_kicad_cli()).parent / "python.exe")
+    tool_py = Path.home() / "Documents" / "KiCad" / "10.0" / "3rdparty" / "plugins" / "KiCadRoutingTools" / "py_tools" / script_name
+    if not tool_py.exists():
+        sys.exit(f"ERROR: KiCadRoutingTools tool not found at {tool_py}")
+    res = subprocess.run([kicad_py, str(tool_py), *tool_args], capture_output=True, text=True)
+    if res.stdout.strip():
+        print(res.stdout.strip())
+    if res.stderr.strip():
+        print(res.stderr.strip(), file=sys.stderr)
+    if res.returncode != 0:
+        sys.exit(res.returncode)
+
+
+def cmd_check_ref_plane(args: argparse.Namespace) -> None:
+    tool_args = [str(Path(args.pcb).resolve())]
+    if args.nets:
+        tool_args.extend(["--nets", *args.nets])
+    if args.step is not None:
+        tool_args.extend(["--step", str(args.step)])
+    if args.json:
+        tool_args.extend(["--json", str(Path(args.json).resolve())])
+    _run_krt_tool("check_reference_plane.py", tool_args)
+
+
+def cmd_check_power_drop(args: argparse.Namespace) -> None:
+    tool_args = [str(Path(args.pcb).resolve()), "--loads", str(Path(args.loads).resolve())]
+    if args.via_plating_um is not None:
+        tool_args.extend(["--via-plating-um", str(args.via_plating_um)])
+    if args.pour_mesh_mm is not None:
+        tool_args.extend(["--pour-mesh-mm", str(args.pour_mesh_mm)])
+    if args.temp_rise is not None:
+        tool_args.extend(["--temp-rise", str(args.temp_rise)])
+    if args.json:
+        tool_args.extend(["--json", str(Path(args.json).resolve())])
+    _run_krt_tool("check_power_drop.py", tool_args)
 
 
 def _run_pcbnew_op(subcmd: str, pcb_path: Path, extra_args: list[str], check_drc: bool, reload_gui: bool) -> None:
@@ -421,6 +607,80 @@ def cmd_add_bcu_gnd_pour(args: argparse.Namespace) -> None:
 
 def cmd_add_gnd_stitch_vias(args: argparse.Namespace) -> None:
     _run_pcbnew_op("add-gnd-stitch-vias", args.pcb, ["--pitch-mm", str(args.pitch_mm), "--inset-mm", str(args.inset_mm), "--clearance-mm", str(args.clearance_mm)], args.check_drc, args.reload)
+
+
+def cmd_add_ep_vias(args: argparse.Namespace) -> None:
+    _run_pcbnew_op(
+        "add-ep-vias",
+        args.pcb,
+        ["--pitch-mm", str(args.pitch_mm), "--edge-margin-mm", str(args.edge_margin_mm), "--min-vias", str(args.min_vias), "--via-size-mm", str(args.via_size_mm), "--via-drill-mm", str(args.via_drill_mm)],
+        args.check_drc,
+        args.reload,
+    )
+
+
+def cmd_strip_fcu_gnd_pour(args: argparse.Namespace) -> None:
+    _run_pcbnew_op(
+        "strip-fcu-gnd-pour",
+        args.pcb,
+        ["--via-size-mm", str(args.via_size_mm), "--via-drill-mm", str(args.via_drill_mm)],
+        args.check_drc,
+        args.reload,
+    )
+
+
+def cmd_inspect_zones(args: argparse.Namespace) -> None:
+    extra = []
+    if args.net:
+        extra += ["--net", args.net]
+    if args.layer:
+        extra += ["--layer", args.layer]
+    if args.verts:
+        extra.append("--verts")
+    _run_pcbnew_op("inspect-zones", args.pcb, extra, False, False)
+
+
+def cmd_edit_zone(args: argparse.Namespace) -> None:
+    extra = ["--index", str(args.index)]
+    if args.net is not None:
+        extra += ["--net", args.net]
+    if args.priority is not None:
+        extra += ["--priority", str(args.priority)]
+    if args.clearance is not None:
+        extra += ["--clearance", str(args.clearance)]
+    if args.min_thickness is not None:
+        extra += ["--min-thickness", str(args.min_thickness)]
+    if args.island_mode is not None:
+        extra += ["--island-mode", str(args.island_mode)]
+    if args.rect is not None:
+        extra += ["--rect", *(str(v) for v in args.rect)]
+    if args.chamfer:
+        extra += ["--chamfer", str(args.chamfer)]
+    if args.refill:
+        extra.append("--refill")
+    _run_pcbnew_op("edit-zone", args.pcb, extra, args.check_drc, args.reload)
+
+
+def cmd_check_power_pads(args: argparse.Namespace) -> None:
+    extra = ["--nets", *args.nets]
+    if args.all:
+        extra.append("--all")
+    _run_pcbnew_op("check-power-pads", args.pcb, extra, False, False)
+
+
+def cmd_fanout_pads(args: argparse.Namespace) -> None:
+    extra = [
+        "--nets", *args.nets,
+        "--stub-width", str(args.stub_width),
+        "--via-size", str(args.via_size),
+        "--via-drill", str(args.via_drill),
+        "--clearance-mm", str(args.clearance_mm),
+    ]
+    if args.refs:
+        extra += ["--refs", *args.refs]
+    if args.refill:
+        extra.append("--refill")
+    _run_pcbnew_op("fanout-pads", args.pcb, extra, args.check_drc, args.reload)
 
 
 def cmd_live_drc(args: argparse.Namespace) -> None:
@@ -897,6 +1157,17 @@ print(f"Updated {{updated}} track segment(s) on {{{args.net!r}}} -> {args.to_wid
     _run_kicad_py(script)
 
 
+_PCBNEW_MATCH_SRC = """
+def _match(sp, ep, x1, y1, x2, y2, tol=0.05):
+    tol = min(tol, max(0.005, math.hypot(x2 - x1, y2 - y1) * 0.4))
+    sx, sy = pcbnew.ToMM(sp[0]), pcbnew.ToMM(sp[1])
+    ex, ey = pcbnew.ToMM(ep[0]), pcbnew.ToMM(ep[1])
+    fwd = math.hypot(sx - x1, sy - y1) <= tol and math.hypot(ex - x2, ey - y2) <= tol
+    rev = math.hypot(sx - x2, sy - y2) <= tol and math.hypot(ex - x1, ey - y1) <= tol
+    return fwd or rev
+""".strip()
+
+
 def cmd_edit_track(args: argparse.Namespace) -> None:
     """Headlessly remove and/or add straight copper segments and vias on a target net."""
     pcb = Path(args.pcb).resolve()
@@ -906,23 +1177,32 @@ def cmd_edit_track(args: argparse.Namespace) -> None:
     remove_vias = [tuple(float(v) for v in item) for item in args.remove_via]
     adds = [(float(item[0]), float(item[1]), float(item[2]), float(item[3]), float(item[4]), item[5]) for item in args.add]
     add_vias = [tuple(float(v) for v in item) for item in args.add_via]
+    via_size = float(args.via_size)
+    via_drill = float(args.via_drill)
+    move_vias = [tuple(float(v) for v in item) for item in args.move_via]
+    resize_vias = [tuple(float(v) for v in item) for item in args.resize_via]
+    re_net_vias = [(float(item[0]), float(item[1]), str(item[2])) for item in args.set_via_net]
     script = f"""
 import math
 import pcbnew
 
 pcb_path = {str(pcb)!r}
 b = pcbnew.LoadBoard(pcb_path)
-net_obj = b.FindNet({args.net!r})
-if net_obj is None:
-    raise SystemExit(f"ERROR: Net {{{args.net!r}}} not found")
+net_name = {args.net!r}
+net_obj = b.FindNet(net_name)
+net_code = None
+if net_obj is not None and hasattr(net_obj, "GetNetCode"):
+    net_code = net_obj.GetNetCode()
+else:
+    for _t in b.GetTracks():
+        if _t.GetNetname() == net_name:
+            net_code = _t.GetNetCode()
+            break
+if net_code is None or net_code <= 0:
+    raise SystemExit(f"ERROR: Net {{net_name!r}} not found (or FindNet returned raw SwigPyObject with no existing track/via)")
 layer_map = {{"F.Cu": pcbnew.F_Cu, "B.Cu": pcbnew.B_Cu, "In1.Cu": pcbnew.In1_Cu, "In2.Cu": pcbnew.In2_Cu}}
 
-def _match(sp, ep, x1, y1, x2, y2, tol=0.05):
-    sx, sy = pcbnew.ToMM(sp[0]), pcbnew.ToMM(sp[1])
-    ex, ey = pcbnew.ToMM(ep[0]), pcbnew.ToMM(ep[1])
-    fwd = math.hypot(sx - x1, sy - y1) <= tol and math.hypot(ex - x2, ey - y2) <= tol
-    rev = math.hypot(sx - x2, sy - y2) <= tol and math.hypot(ex - x1, ey - y1) <= tol
-    return fwd or rev
+{_PCBNEW_MATCH_SRC}
 
 removed = 0
 removed_vias = 0
@@ -962,27 +1242,86 @@ for vx, vy in {remove_vias!r}:
 added = 0
 for ax1, ay1, ax2, ay2, width_mm, lay in {adds!r}:
     seg = pcbnew.PCB_TRACK(b)
-    seg.SetNet(net_obj)
     seg.SetLayer(layer_map[lay])
     seg.SetWidth(pcbnew.FromMM(width_mm))
     seg.SetStart(pcbnew.VECTOR2I(pcbnew.FromMM(ax1), pcbnew.FromMM(ay1)))
     seg.SetEnd(pcbnew.VECTOR2I(pcbnew.FromMM(ax2), pcbnew.FromMM(ay2)))
     b.Add(seg)
+    seg.SetNetCode(net_code)
+    assert seg.GetNetname() == net_name, f"Segment net mismatch: expected {{net_name!r}}, got {{seg.GetNetname()!r}}"
     added += 1
 
 added_vias = 0
 for vx, vy in {add_vias!r}:
     via = pcbnew.PCB_VIA(b)
     via.SetPosition(pcbnew.VECTOR2I(pcbnew.FromMM(vx), pcbnew.FromMM(vy)))
-    via.SetWidth(pcbnew.FromMM(0.6))
-    via.SetDrill(pcbnew.FromMM(0.3))
-    via.SetNet(net_obj)
+    via.SetWidth(pcbnew.FromMM({via_size!r}))
+    via.SetDrill(pcbnew.FromMM({via_drill!r}))
+    via.SetLayerPair(pcbnew.F_Cu, pcbnew.B_Cu)
     via.SetTeardropsEnabled(True)
     b.Add(via)
+    via.SetNetCode(net_code)
+    assert via.GetNetname() == net_name, f"Via net mismatch: expected {{net_name!r}}, got {{via.GetNetname()!r}}"
     added_vias += 1
 
+def _resolve_nc(name):
+    obj = b.FindNet(name)
+    if obj is not None and hasattr(obj, "GetNetCode"):
+        c = int(obj.GetNetCode())
+        if c > 0:
+            return c
+    for _t in b.GetTracks():
+        if _t.GetNetname() == name:
+            return int(_t.GetNetCode())
+    for _fp in b.GetFootprints():
+        for _p in _fp.Pads():
+            if _p.GetNetname() == name:
+                return int(_p.GetNetCode())
+    raise SystemExit(f"ERROR: Net {{name!r}} not found")
+
+modified_vias = 0
+for ox, oy, nx, ny in {move_vias!r}:
+    hits = [
+        t for t in b.GetTracks()
+        if type(t).__name__ == "PCB_VIA" and t.GetNetname() == net_name
+        and math.hypot(pcbnew.ToMM(t.GetPosition().x) - ox, pcbnew.ToMM(t.GetPosition().y) - oy) <= 0.05
+    ]
+    if not hits:
+        raise SystemExit(f"ERROR: Via ({{ox}},{{oy}}) not found on {{net_name!r}} for --move-via")
+    for h in hits:
+        h.SetPosition(pcbnew.VECTOR2I(pcbnew.FromMM(nx), pcbnew.FromMM(ny)))
+        assert h.GetNetname() == net_name
+        modified_vias += 1
+
+for vx, vy, sz, dr in {resize_vias!r}:
+    hits = [
+        t for t in b.GetTracks()
+        if type(t).__name__ == "PCB_VIA" and t.GetNetname() == net_name
+        and math.hypot(pcbnew.ToMM(t.GetPosition().x) - vx, pcbnew.ToMM(t.GetPosition().y) - vy) <= 0.05
+    ]
+    if not hits:
+        raise SystemExit(f"ERROR: Via ({{vx}},{{vy}}) not found on {{net_name!r}} for --resize-via")
+    for h in hits:
+        h.SetWidth(pcbnew.FromMM(sz))
+        h.SetDrill(pcbnew.FromMM(dr))
+        modified_vias += 1
+
+for vx, vy, new_net in {re_net_vias!r}:
+    hits = [
+        t for t in b.GetTracks()
+        if type(t).__name__ == "PCB_VIA" and t.GetNetname() == net_name
+        and math.hypot(pcbnew.ToMM(t.GetPosition().x) - vx, pcbnew.ToMM(t.GetPosition().y) - vy) <= 0.05
+    ]
+    if not hits:
+        raise SystemExit(f"ERROR: Via ({{vx}},{{vy}}) not found on {{net_name!r}} for --set-via-net")
+    target_nc = _resolve_nc(new_net)
+    for h in hits:
+        h.SetNetCode(target_nc)
+        assert h.GetNetname() == new_net, f"Via re-net failed: expected {{new_net!r}}, got {{h.GetNetname()!r}}"
+        modified_vias += 1
+
 b.Save(pcb_path)
-print(f"Edited {{{args.net!r}}}: removed {{removed}} seg(s)/{{removed_vias}} via(s), added {{added}} seg(s)/{{added_vias}} via(s)")
+print(f"Edited {{{args.net!r}}}: removed {{removed}} seg(s)/{{removed_vias}} via(s), added {{added}} seg(s)/{{added_vias}} via(s), modified {{modified_vias}} via(s)")
 """
     _run_kicad_py(script)
 
@@ -1113,6 +1452,7 @@ b = pcbnew.LoadBoard({str(pcb)!r})
 refs = set({list(args.refs)!r})
 box = {args.box!r}
 layer_filter = {args.layer!r}
+show_bbox = {bool(args.bbox)!r}
 for fp in sorted(b.GetFootprints(), key=lambda f: f.GetReference()):
     ref = fp.GetReference()
     if refs and ref not in refs:
@@ -1123,12 +1463,84 @@ for fp in sorted(b.GetFootprints(), key=lambda f: f.GetReference()):
     x, y = pcbnew.ToMM(p.x), pcbnew.ToMM(p.y)
     if box and not (box[0] <= x <= box[2] and box[1] <= y <= box[3]):
         continue
-    print(f"{{ref:6s}} ({{fp.GetValue():20s}}) @ ({{x:.2f}}, {{y:.2f}}) rot={{fp.GetOrientationDegrees():.0f}} layer={{fp.GetLayerName()}} fp={{fp.GetFPIDAsString()}}")
-    if refs or box:
-        for pad in sorted(fp.Pads(), key=lambda pd: (int(pd.GetNumber()) if pd.GetNumber().isdigit() else 999, pd.GetNumber())):
-            pp = pad.GetPosition()
-            sz = pad.GetSize()
-            print(f"  pad {{pad.GetNumber():2s}} [{{pad.GetNetname()}}] @ ({{pcbnew.ToMM(pp.x):.2f}}, {{pcbnew.ToMM(pp.y):.2f}}) sz=({{pcbnew.ToMM(sz.x):.2f}}x{{pcbnew.ToMM(sz.y):.2f}})")
+    bb_str = ""
+    if show_bbox:
+        bb = fp.GetBoundingBox(False, False)
+        bb_str = f" bb=({{pcbnew.ToMM(bb.GetX()):.2f}},{{pcbnew.ToMM(bb.GetY()):.2f}},{{pcbnew.ToMM(bb.GetRight()):.2f}},{{pcbnew.ToMM(bb.GetBottom()):.2f}})"
+    print(f"{{ref:6s}} ({{fp.GetValue():20s}}) @ ({{x:.2f}}, {{y:.2f}}) rot={{fp.GetOrientationDegrees():.0f}} layer={{fp.GetLayerName()}} fp={{fp.GetFPIDAsString()}}{{bb_str}}")
+        if refs or box:
+            for pad in sorted(fp.Pads(), key=lambda pd: (int(pd.GetNumber()) if pd.GetNumber().isdigit() else 999, pd.GetNumber())):
+                pp = pad.GetPosition()
+                sz = pad.GetSize()
+                print(f"  pad {{pad.GetNumber():2s}} [{{pad.GetNetname()}}] @ ({{pcbnew.ToMM(pp.x):.2f}}, {{pcbnew.ToMM(pp.y):.2f}}) sz=({{pcbnew.ToMM(sz.x):.2f}}x{{pcbnew.ToMM(sz.y):.2f}})")
+"""
+    _run_kicad_py(script)
+
+
+def cmd_inspect_silk(args: argparse.Namespace) -> None:
+    """Headlessly list refdes positions, visibility, collisions, and free-standing silk texts."""
+    pcb = Path(args.pcb).resolve()
+    if not pcb.is_file():
+        sys.exit(f"ERROR: PCB file not found: {pcb}")
+    script = f"""
+import pcbnew
+
+b = pcbnew.LoadBoard({str(pcb)!r})
+refs = set({list(args.refs)!r})
+only_issues = {bool(args.issues_only)!r}
+
+def _bb(item):
+    bb = item.GetBoundingBox()
+    return (pcbnew.ToMM(bb.GetX()), pcbnew.ToMM(bb.GetY()), pcbnew.ToMM(bb.GetRight()), pcbnew.ToMM(bb.GetBottom()))
+
+def _hit(a, c, pad=0.05):
+    return not (a[2] + pad < c[0] or c[2] + pad < a[0] or a[3] + pad < c[1] or c[3] + pad < a[1])
+
+pads = []
+for fp in b.GetFootprints():
+    for pd in fp.Pads():
+        pads.append((fp.GetReference(), pd.GetNumber(), _bb(pd)))
+
+ref_items = []
+for fp in sorted(b.GetFootprints(), key=lambda f: f.GetReference()):
+    r = fp.Reference()
+    ref = fp.GetReference()
+    if refs and ref not in refs:
+        continue
+    if not r.IsVisible():
+        if not only_issues:
+            print(f"  {{ref:8s}} HIDDEN")
+        continue
+    pos = r.GetPosition()
+    bb = _bb(r)
+    ref_items.append((ref, r.GetLayerName(), pcbnew.ToMM(pos.x), pcbnew.ToMM(pos.y), r.GetTextAngleDegrees(), bb))
+
+issues = 0
+for i, (ref, lay, x, y, rot, bb) in enumerate(ref_items):
+    flags = []
+    for pr, pn, pbb in pads:
+        if _hit(bb, pbb, 0.0):
+            flags.append(f"pad:{{pr}}.{{pn}}")
+            if len(flags) >= 3:
+                break
+    for j, (ref2, lay2, _x2, _y2, _r2, bb2) in enumerate(ref_items):
+        if j != i and lay == lay2 and _hit(bb, bb2, 0.0):
+            flags.append(f"ref:{{ref2}}")
+    if flags:
+        issues += 1
+    if only_issues and not flags:
+        continue
+    fstr = "  [" + ", ".join(flags[:4]) + "]" if flags else ""
+    print(f"  {{ref:8s}} {{lay:7s}} @ ({{x:6.2f}}, {{y:6.2f}}) rot={{rot:5.1f}}{{fstr}}")
+
+if {bool(args.include_texts)!r}:
+    print("Standalone silk texts:")
+    for d in b.GetDrawings():
+        if type(d).__name__ == "PCB_TEXT" and d.GetLayerName() in ("F.SilkS", "B.SilkS"):
+            p = d.GetPosition()
+            print(f"  {{d.GetLayerName():7s}} @ ({{pcbnew.ToMM(p.x):6.2f}}, {{pcbnew.ToMM(p.y):6.2f}}) sz={{pcbnew.ToMM(d.GetTextHeight()):.2f}} {{d.GetText()!r}}")
+
+print(f"Refdes items checked: {{len(ref_items)}}, collisions: {{issues}}")
 """
     _run_kicad_py(script)
 
@@ -1323,6 +1735,61 @@ for tr in b.GetTracks():
     _run_kicad_py(script)
 
 
+def cmd_check_zone_islands(args: argparse.Namespace) -> None:
+    """Headlessly list filled zone islands and flag any island with no same-net via/PTH."""
+    pcb = Path(args.pcb).resolve()
+    if not pcb.is_file():
+        sys.exit(f"ERROR: PCB file not found: {pcb}")
+    net = args.net
+    layer = args.layer
+    min_area = float(args.min_area)
+    script = f"""
+import pcbnew
+
+b = pcbnew.LoadBoard({str(pcb)!r})
+target_net = {net!r}
+target_layer = {layer!r}
+min_area = {min_area!r}
+
+anchors = []
+for t in b.GetTracks():
+    if type(t).__name__ == "PCB_VIA" and t.GetNetname() == target_net:
+        anchors.append((t.GetPosition(), "via"))
+for fp in b.GetFootprints():
+    for pad in fp.Pads():
+        if pad.GetNetname() == target_net and pad.GetAttribute() == pcbnew.PAD_ATTRIB_PTH:
+            anchors.append((pad.GetPosition(), f"pad {{fp.GetReference()}}.{{pad.GetName()}}"))
+
+orphans = 0
+for z in b.Zones():
+    if z.GetNetname() != target_net:
+        continue
+    lay = b.GetLayerName(z.GetFirstLayer())
+    if target_layer and lay != target_layer:
+        continue
+    poly = z.GetFilledPolysList(z.GetFirstLayer())
+    count = poly.OutlineCount()
+    print(f"Zone [{{target_net}}] on {{lay}}: {{count}} island(s), island_mode={{z.GetIslandRemovalMode()}}")
+    for idx in range(count):
+        o = poly.Outline(idx)
+        area = o.Area() / 1e12
+        if area < min_area:
+            continue
+        hits = [lbl for pt, lbl in anchors if o.PointInside(pt)]
+        bb = o.BBox()
+        x0, y0 = pcbnew.ToMM(bb.GetLeft()), pcbnew.ToMM(bb.GetTop())
+        x1, y1 = pcbnew.ToMM(bb.GetRight()), pcbnew.ToMM(bb.GetBottom())
+        cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+        if not hits:
+            orphans += 1
+            print(f"  ORPHAN island {{idx}}: center=({{cx:.2f}}, {{cy:.2f}}) x=[{{x0:.2f}}, {{x1:.2f}}] y=[{{y0:.2f}}, {{y1:.2f}}] area={{area:.2f}} mm2")
+        elif {bool(args.all)!r}:
+            print(f"  OK     island {{idx}}: center=({{cx:.2f}}, {{cy:.2f}}) area={{area:.2f}} mm2 anchors={{len(hits)}}")
+print(f"Orphan islands (no via/PTH): {{orphans}}")
+"""
+    _run_kicad_py(script)
+
+
 def _normalize_batch_ops(raw: object) -> list[dict]:
     """Normalize batch JSON ops, accepting both list tuples and 'LAYER:x1,y1->x2,y2' strings."""
     ops = raw["ops"] if isinstance(raw, dict) else raw
@@ -1410,12 +1877,7 @@ ops = {ops!r}
 b = pcbnew.LoadBoard(pcb_path)
 layer_map = {{"F.Cu": pcbnew.F_Cu, "B.Cu": pcbnew.B_Cu, "In1.Cu": pcbnew.In1_Cu, "In2.Cu": pcbnew.In2_Cu}}
 
-def _match(sp, ep, x1, y1, x2, y2, tol=0.05):
-    sx, sy = pcbnew.ToMM(sp[0]), pcbnew.ToMM(sp[1])
-    ex, ey = pcbnew.ToMM(ep[0]), pcbnew.ToMM(ep[1])
-    fwd = math.hypot(sx - x1, sy - y1) <= tol and math.hypot(ex - x2, ey - y2) <= tol
-    rev = math.hypot(sx - x2, sy - y2) <= tol and math.hypot(ex - x1, ey - y1) <= tol
-    return fwd or rev
+{_PCBNEW_MATCH_SRC}
 
 did_refill = False
 for idx, op in enumerate(ops, 1):
@@ -1444,7 +1906,21 @@ for idx, op in enumerate(ops, 1):
     elif kind == "edit-track":
         net_name = op["net"]
         net_obj = b.FindNet(net_name)
-        if net_obj is None:
+        net_code = int(net_obj.GetNetCode()) if (net_obj is not None and hasattr(net_obj, "GetNetCode")) else None
+        if net_code is None or net_code <= 0:
+            for _t in b.GetTracks():
+                if _t.GetNetname() == net_name:
+                    net_code = int(_t.GetNetCode())
+                    break
+        if net_code is None or net_code <= 0:
+            for _fp in b.GetFootprints():
+                for _p in _fp.Pads():
+                    if _p.GetNetname() == net_name:
+                        net_code = int(_p.GetNetCode())
+                        break
+                if net_code is not None and net_code > 0:
+                    break
+        if net_code is None or net_code <= 0:
             raise SystemExit(f"ERROR [op {{idx}}]: Net {{net_name!r}} not found")
         removed = removed_vias = added = added_vias = 0
         if op.get("clear"):
@@ -1468,16 +1944,22 @@ for idx, op in enumerate(ops, 1):
                 b.Delete(h); removed_vias += 1
         for ax1, ay1, ax2, ay2, width_mm, lay in op.get("add", []):
             seg = pcbnew.PCB_TRACK(b)
-            seg.SetNet(net_obj); seg.SetLayer(layer_map[lay]); seg.SetWidth(pcbnew.FromMM(float(width_mm)))
+            seg.SetLayer(layer_map[lay]); seg.SetWidth(pcbnew.FromMM(float(width_mm)))
             seg.SetStart(pcbnew.VECTOR2I(pcbnew.FromMM(float(ax1)), pcbnew.FromMM(float(ay1))))
             seg.SetEnd(pcbnew.VECTOR2I(pcbnew.FromMM(float(ax2)), pcbnew.FromMM(float(ay2))))
-            b.Add(seg); added += 1
+            b.Add(seg); seg.SetNetCode(net_code)
+            assert seg.GetNetname() == net_name
+            added += 1
+        v_sz = float(op.get("via_size", 0.6))
+        v_dr = float(op.get("via_drill", 0.3))
         for vx, vy in op.get("add_via", []):
             via = pcbnew.PCB_VIA(b)
-            via.SetNet(net_obj); via.SetViaType(pcbnew.VIATYPE_THROUGH)
             via.SetPosition(pcbnew.VECTOR2I(pcbnew.FromMM(float(vx)), pcbnew.FromMM(float(vy))))
-            via.SetWidth(pcbnew.F_Cu, pcbnew.FromMM(0.6)); via.SetDrill(pcbnew.FromMM(0.3))
-            b.Add(via); added_vias += 1
+            via.SetWidth(pcbnew.FromMM(v_sz)); via.SetDrill(pcbnew.FromMM(v_dr))
+            via.SetLayerPair(pcbnew.F_Cu, pcbnew.B_Cu)
+            b.Add(via); via.SetNetCode(net_code)
+            assert via.GetNetname() == net_name
+            added_vias += 1
         print(f"[batch {{idx}}] edit-track {{net_name}}: -{{removed}}s/-{{removed_vias}}v +{{added}}s/+{{added_vias}}v")
     elif kind == "edit-refdes":
         fp = b.FindFootprintByReference(op["ref"])
@@ -1491,6 +1973,19 @@ for idx, op in enumerate(ops, 1):
         if op.get("rot") is not None:
             ref_txt.SetTextAngleDegrees(float(op["rot"]))
         print(f"[batch {{idx}}] edit-refdes {{op['ref']}} -> ({{nx:.2f}}, {{ny:.2f}})")
+    elif kind == "add-silk":
+        txt = pcbnew.PCB_TEXT(b)
+        txt.SetText(str(op["text"]))
+        txt.SetLayer(pcbnew.B_SilkS if op.get("layer") == "B.SilkS" else pcbnew.F_SilkS)
+        txt.SetPosition(pcbnew.VECTOR2I(pcbnew.FromMM(float(op["x"])), pcbnew.FromMM(float(op["y"]))))
+        sz = float(op.get("size", 1.0))
+        th = float(op.get("thickness", 0.15))
+        txt.SetTextSize(pcbnew.VECTOR2I(pcbnew.FromMM(sz), pcbnew.FromMM(sz)))
+        txt.SetTextThickness(pcbnew.FromMM(th))
+        if op.get("rot") is not None:
+            txt.SetTextAngleDegrees(float(op["rot"]))
+        b.Add(txt)
+        print(f"[batch {{idx}}] add-silk {{op['text']!r}} @ ({{op['x']}}, {{op['y']}})")
     elif kind == "refill":
         pcbnew.ZONE_FILLER(b).Fill(b.Zones())
         did_refill = True
@@ -1581,6 +2076,9 @@ def main() -> None:
         default=None,
         help="Acceptable length spread within a match group, mm (router default 0.1)",
     )
+    rt.add_argument("--fab-tier", choices=["standard", "advanced", "auto"], default="standard")
+    rt.add_argument("--escalation", choices=["off", "board", "fab"], default="off")
+    rt.add_argument("--strict-sizes", action="store_true", help="Exit non-zero if any feature was delivered below its requested size")
     rt.add_argument("--refill", action="store_true")
     rt.add_argument(
         "--island-mode",
@@ -1590,16 +2088,61 @@ def main() -> None:
         help="Zone island removal for --refill (default -1: respect each zone's saved setting)",
     )
     rt.add_argument("--reload", action="store_true")
-    rt.add_argument(
-        "--timeout",
-        type=int,
-        default=None,
-        help="Optional timeout in seconds for route.py (defaults to 45s when --out is used)",
-    )
+    rt.add_argument("--timeout", type=int, default=None, help="Optional timeout in seconds for route.py (defaults to 45s when --out is used)")
+
+    rd = sub.add_parser("route-diff", help="Coupled differential-pair router wrapper (KiCadRoutingTools route_diff.py)")
+    rd.add_argument("pcb", type=Path)
+    rd.add_argument("--nets", nargs="+", required=True)
+    rd.add_argument("--layers", nargs="+", default=["F.Cu", "B.Cu"])
+    rd.add_argument("--out", type=Path, default=None)
+    rd.add_argument("--track-width", type=float, default=None)
+    rd.add_argument("--diff-pair-gap", type=float, default=None)
+    rd.add_argument("--impedance", type=float, default=None)
+    rd.add_argument("--force-reroute", action="store_true")
+    rd.add_argument("--ordering", choices=["inside_out", "mps", "original"], default=None)
+    rd.add_argument("--via-cost", type=int, default=None)
+    rd.add_argument("--via-size", type=float, default=None)
+    rd.add_argument("--via-drill", type=float, default=None)
+    rd.add_argument("--fab-tier", choices=["standard", "advanced", "auto"], default="standard")
+    rd.add_argument("--escalation", choices=["off", "board", "fab"], default="off")
+    rd.add_argument("--strict-sizes", action="store_true")
+    rd.add_argument("--refill", action="store_true")
+    rd.add_argument("--island-mode", type=int, choices=[-1, 0, 1, 2], default=-1)
+    rd.add_argument("--reload", action="store_true")
+    rd.add_argument("--timeout", type=int, default=None)
+
+    gr = sub.add_parser("grid-route", help="Route a point-to-point octilinear A* connection via grid_router.py")
+    gr.add_argument("pcb", type=Path)
+    gr.add_argument("--net", required=True)
+    gr.add_argument("--from", dest="src", nargs=2, type=float, required=True, metavar=("X", "Y"))
+    gr.add_argument("--to", dest="dst", nargs=2, type=float, required=True, metavar=("X", "Y"))
+    gr.add_argument("--start-layers", nargs="+", choices=["F.Cu", "B.Cu"], default=["F.Cu"])
+    gr.add_argument("--goal-layers", nargs="+", choices=["F.Cu", "B.Cu"], default=["F.Cu", "B.Cu"])
+    gr.add_argument("--bbox", nargs=4, type=float, default=None, metavar=("X0", "Y0", "X1", "Y1"))
+    gr.add_argument("--margin", type=float, default=8.0)
+    gr.add_argument("--grid", type=float, default=0.2)
+    gr.add_argument("--width", type=float, default=None)
+    gr.add_argument("--bcu-penalty", type=float, default=0.15)
+    gr.add_argument("--out", default=None)
+    gr.add_argument("--reload", action="store_true")
 
     cd = sub.add_parser("clean-dangling", help="Delete track_dangling and via_dangling items via DRC + kipy")
     cd.add_argument("--reload", action="store_true")
     sub.add_parser("layout-check", help="Compact copper layout compliance check (USB skew, power widths, distances, via-in-pad)")
+
+    rp = sub.add_parser("check-ref-plane", help="Report where signal tracks leave their reference plane (KiCadRoutingTools)")
+    rp.add_argument("pcb", type=Path)
+    rp.add_argument("--nets", nargs="*", default=[])
+    rp.add_argument("--step", type=float, default=None)
+    rp.add_argument("--json", type=Path, default=None)
+
+    pd_cmd = sub.add_parser("check-power-drop", help="Report voltage drop per load and current per via (KiCadRoutingTools)")
+    pd_cmd.add_argument("pcb", type=Path)
+    pd_cmd.add_argument("--loads", type=Path, required=True)
+    pd_cmd.add_argument("--via-plating-um", type=float, default=None)
+    pd_cmd.add_argument("--pour-mesh-mm", type=float, default=None)
+    pd_cmd.add_argument("--temp-rise", type=float, default=None)
+    pd_cmd.add_argument("--json", type=Path, default=None)
 
     az = sub.add_parser("add-zone", help="Add a rectangular copper pour zone via pcbnew and refill")
     az.add_argument("pcb", type=Path)
@@ -1627,6 +2170,23 @@ def main() -> None:
     sv.add_argument("--clearance-mm", type=float, default=1.5)
     sv.add_argument("--check-drc", action="store_true")
     sv.add_argument("--reload", action="store_true")
+
+    ep = sub.add_parser("add-ep-vias", help="Add thermal GND via grid inside U* exposed thermal pads via pcbnew_ops")
+    ep.add_argument("pcb", type=Path)
+    ep.add_argument("--pitch-mm", type=float, default=1.0)
+    ep.add_argument("--edge-margin-mm", type=float, default=0.45)
+    ep.add_argument("--min-vias", type=int, default=4)
+    ep.add_argument("--via-size-mm", type=float, default=0.6)
+    ep.add_argument("--via-drill-mm", type=float, default=0.3)
+    ep.add_argument("--check-drc", action="store_true")
+    ep.add_argument("--reload", action="store_true")
+
+    sf_pour = sub.add_parser("strip-fcu-gnd-pour", help="Drop safe GND via fanouts for F.Cu SMD pads and remove F.Cu GND zone(s)")
+    sf_pour.add_argument("pcb", type=Path)
+    sf_pour.add_argument("--via-size-mm", type=float, default=0.6)
+    sf_pour.add_argument("--via-drill-mm", type=float, default=0.3)
+    sf_pour.add_argument("--check-drc", action="store_true")
+    sf_pour.add_argument("--reload", action="store_true")
 
     ld = sub.add_parser("live-drc", help="Run kicad-cli DRC on unsaved live kipy board snapshot")
     ld.add_argument("board_dir", type=Path)
@@ -1717,6 +2277,11 @@ def main() -> None:
     et.add_argument("--remove-via", nargs=2, action="append", default=[], metavar=("X", "Y"))
     et.add_argument("--add", nargs=6, action="append", default=[], metavar=("X1", "Y1", "X2", "Y2", "WIDTH", "LAYER"))
     et.add_argument("--add-via", nargs=2, action="append", default=[], metavar=("X", "Y"))
+    et.add_argument("--via-size", type=float, default=0.6, help="Outer pad diameter in mm for --add-via (default: 0.6)")
+    et.add_argument("--via-drill", type=float, default=0.3, help="Drill diameter in mm for --add-via (default: 0.3)")
+    et.add_argument("--move-via", nargs=4, action="append", default=[], metavar=("OLD_X", "OLD_Y", "NEW_X", "NEW_Y"))
+    et.add_argument("--resize-via", nargs=4, action="append", default=[], metavar=("X", "Y", "SIZE", "DRILL"))
+    et.add_argument("--set-via-net", nargs=3, action="append", default=[], metavar=("X", "Y", "NEW_NET"))
 
     af = sub.add_parser("add-footprint", help="Headlessly place a library footprint (e.g. fiducial) on the PCB")
     af.add_argument("pcb", type=Path)
@@ -1736,12 +2301,20 @@ def main() -> None:
     ifp.add_argument("--refs", nargs="*", default=[])
     ifp.add_argument("--box", nargs=4, type=float, default=None, metavar=("X0", "Y0", "X1", "Y1"))
     ifp.add_argument("--layer", choices=["F.Cu", "B.Cu"], default=None)
+    ifp.add_argument("--bbox", action="store_true", help="Include footprint bounding box coordinates")
 
     ins = sub.add_parser("inspect-nets", help="Headlessly dump tracks and vias on target nets or in a --box")
     ins.add_argument("pcb", type=Path)
     ins.add_argument("--nets", nargs="*", default=[])
     ins.add_argument("--box", nargs=4, type=float, default=None, metavar=("X0", "Y0", "X1", "Y1"))
     ins.add_argument("--layer", choices=["F.Cu", "B.Cu", "In1.Cu", "In2.Cu"], default=None)
+
+    czi = sub.add_parser("check-zone-islands", help="Headlessly list zone islands and flag islands without a same-net via/PTH")
+    czi.add_argument("pcb", type=Path)
+    czi.add_argument("--net", default="GND", help="Net name to inspect (default: GND)")
+    czi.add_argument("--layer", choices=["F.Cu", "B.Cu", "In1.Cu", "In2.Cu"], default=None)
+    czi.add_argument("--min-area", type=float, default=0.0, help="Skip islands smaller than this area in mm2")
+    czi.add_argument("--all", action="store_true", help="Print anchored islands too, not only orphans")
 
     rc = sub.add_parser("render-closeups", help="Render top/bottom 3D PNGs and crop quadrant closeups")
     rc.add_argument("pcb", type=Path)
@@ -1752,7 +2325,50 @@ def main() -> None:
     st = sub.add_parser("simplify-traces", help="Merge consecutive collinear same-width degree-2 track segments")
     st.add_argument("pcb", type=Path)
 
-    bt = sub.add_parser("batch", help="Run a JSON list of move-fp/edit-track/edit-refdes/refill ops in one KiCad pass")
+    isk = sub.add_parser("inspect-silk", help="Headlessly inspect refdes positions, overlaps, and standalone silk texts")
+    isk.add_argument("pcb", type=Path)
+    isk.add_argument("--refs", nargs="*", default=[])
+    isk.add_argument("--issues-only", action="store_true")
+    isk.add_argument("--include-texts", action="store_true")
+
+    iz = sub.add_parser("inspect-zones", help="Headlessly dump zone nets, layers, priorities, clearances, and outlines")
+    iz.add_argument("pcb", type=Path)
+    iz.add_argument("--net", default=None)
+    iz.add_argument("--layer", choices=["F.Cu", "B.Cu", "In1.Cu", "In2.Cu"], default=None)
+    iz.add_argument("--verts", action="store_true")
+
+    ez = sub.add_parser("edit-zone", help="Headlessly update an existing zone's net, priority, clearance, or polygon")
+    ez.add_argument("pcb", type=Path)
+    ez.add_argument("--index", type=int, required=True)
+    ez.add_argument("--net", default=None)
+    ez.add_argument("--priority", type=int, default=None)
+    ez.add_argument("--clearance", type=float, default=None)
+    ez.add_argument("--min-thickness", type=float, default=None)
+    ez.add_argument("--island-mode", type=int, choices=[0, 1, 2], default=None)
+    ez.add_argument("--rect", nargs=4, type=float, default=None, metavar=("X0", "Y0", "X1", "Y1"))
+    ez.add_argument("--chamfer", type=float, default=0.0)
+    ez.add_argument("--refill", action="store_true")
+    ez.add_argument("--check-drc", action="store_true")
+    ez.add_argument("--reload", action="store_true")
+
+    cpp = sub.add_parser("check-power-pads", help="Flag SMD pads on target net(s) lacking a local stub, via, or PTH")
+    cpp.add_argument("pcb", type=Path)
+    cpp.add_argument("--nets", nargs="+", required=True)
+    cpp.add_argument("--all", action="store_true")
+
+    fp_cmd = sub.add_parser("fanout-pads", help="Add clearance-checked short stub + via fanouts for SMD pads on target net(s)")
+    fp_cmd.add_argument("pcb", type=Path)
+    fp_cmd.add_argument("--nets", nargs="+", required=True)
+    fp_cmd.add_argument("--refs", nargs="*", default=[])
+    fp_cmd.add_argument("--stub-width", type=float, default=0.25)
+    fp_cmd.add_argument("--via-size", type=float, default=0.6)
+    fp_cmd.add_argument("--via-drill", type=float, default=0.3)
+    fp_cmd.add_argument("--clearance-mm", type=float, default=0.2)
+    fp_cmd.add_argument("--refill", action="store_true")
+    fp_cmd.add_argument("--check-drc", action="store_true")
+    fp_cmd.add_argument("--reload", action="store_true")
+
+    bt = sub.add_parser("batch", help="Run a JSON list of move-fp/edit-track/edit-refdes/add-silk/refill ops in one KiCad pass")
     bt.add_argument("pcb", type=Path)
     bt.add_argument("--file", type=Path, required=True, help="JSON file containing ops list or {'ops': [...]}")
     bt.add_argument("--refill", action="store_true", help="Refill zones after applying ops")
@@ -1765,11 +2381,17 @@ def main() -> None:
         "check-via-in-pad": cmd_check_via_in_pad,
         "widen-nets": cmd_widen_nets,
         "route": cmd_route,
+        "route-diff": cmd_route_diff,
+        "grid-route": cmd_grid_route,
         "clean-dangling": cmd_clean_dangling,
         "layout-check": cmd_layout_check,
+        "check-ref-plane": cmd_check_ref_plane,
+        "check-power-drop": cmd_check_power_drop,
         "add-zone": cmd_add_zone,
         "add-bcu-gnd-pour": cmd_add_bcu_gnd_pour,
         "add-gnd-stitch-vias": cmd_add_gnd_stitch_vias,
+        "add-ep-vias": cmd_add_ep_vias,
+        "strip-fcu-gnd-pour": cmd_strip_fcu_gnd_pour,
         "live-drc": cmd_live_drc,
         "drc": cmd_drc,
         "reload": cmd_reload,
@@ -1785,7 +2407,13 @@ def main() -> None:
         "edit-track": cmd_edit_track,
         "add-footprint": cmd_add_footprint,
         "inspect-fp": cmd_inspect_fp,
+        "inspect-silk": cmd_inspect_silk,
+        "inspect-zones": cmd_inspect_zones,
+        "edit-zone": cmd_edit_zone,
+        "check-power-pads": cmd_check_power_pads,
+        "fanout-pads": cmd_fanout_pads,
         "inspect-nets": cmd_inspect_nets,
+        "check-zone-islands": cmd_check_zone_islands,
         "render-closeups": cmd_render_closeups,
         "simplify-traces": cmd_simplify_traces,
         "batch": cmd_batch,

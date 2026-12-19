@@ -21,6 +21,7 @@ python .agents/pcb.py edit free-grid --w 4 --h 4 --x0 136 --x1 184 --y0 86 --y1 
 python .agents/pcb.py edit route float --nets "GND" --refill --reload --apply --backup
 python .agents/pcb.py edit drc float --fail-on-error            # fast headless DRC, no full audit
 python .agents/pcb.py edit reload                             # pull headless writes into the GUI
+python .agents/pcb.py update-router [--apply] [--tag vX.Y.Z]   # update KiCadRoutingTools w/ rollback
 python .agents/pcb.py audit --render                          # verify after edits
 ```
 
@@ -70,4 +71,23 @@ Mutating verbs (`route`, `widen-nets`, `clean-dangling`, `add-zone`, `add-bcu-gn
 ## Reliability & Mutation Guardrails
 - **`ipc` vs. `saved` Consistency**: Never silently fall back to editing files on disk if `kipy` IPC drops mid-session; save or revert cleanly first.
 - **Bounded Batches + Live Readback**: Apply placement/routing edits in one batch per board region/phase (stopping to `/compact` around ~200k tokens) and verify live coordinates/DRC (`kicad-cli pcb drc --schematic-parity`) before overwriting saved files.
+- **Staged Router Batches (Never `--nets "*"`)**: Never pass `--nets "*"` to `route` (it pulls in `GND` and hangs). Route in small staged batches (`<= 15` nets per call with `--timeout 120`): critical diff/SPI/I2C buses first, then remaining signals (default `--via-cost 75`), then power nets (`--power-nets` + `--power-nets-widths` + `--refill`). For `DP1`/`DN1` pairs that `route-diff` does not match, use `route --bus --length-match-group`.
 - **DRC Ownership Attribution**: Distinguish `footprint`-owned intrinsic issues (e.g., `U11` `DMX3_TEX` pad spacing) from `board`-owned routing/silkscreen defects.
+
+## 4-Layer Layout & Routing Discipline
+1. **No full-board `F.Cu` `GND` pour on 4-layer boards**: Keep `GND` on inner planes (`In1.Cu`/`In2.Cu`) and reserve `F.Cu` for clean signal routing and compact local power polygons. Full-board `F.Cu` `GND` pours cause split-zone unconnected items, pour necking, and isolated copper islands between traces.
+2. **Hand-route MCU fanouts, buses, and differential pairs**: Use KiCad's interactive router (`Push & Shove`, `Route Differential Pair`, `Tune Length`) for parallel, evenly spaced 45° bundles rather than autorouting dense buses (autorouters leave `route_detours`, `collinear_chains`, `excessive_vias`, and width steps).
+3. **Pack passives and GND via drops tightly around each IC**: Place decoupling caps and series/pull-up resistors right at the pins they serve with uniform orientation and immediate `GND` via drops to `In1.Cu`, leaving wide, unobstructed routing channels between blocks.
+4. **Use compact local polygons for high-current power pads**: Prefer short, solid polygons on `F.Cu` (e.g. `VBUS`, `VBAT`, `12 V`) over long fat traces that trigger `redundant_fat_traces` or width transitions.
+5. **Replicate repeated subcircuits**: For identical channels, lay out one hierarchical sheet cleanly and use KiCad's `Replicate Layout`.
+
+## 4-Layer Placement Hierarchy & Rules
+Follow this priority order from fixed mechanics down to general passives:
+1. **Fixed Mechanicals**: Place and lock mounting holes, board-edge connectors (USB, headers), switches, and LEDs first.
+2. **Protection & Interface**: Place ESD/TVS diodes (`USBLC6`, `ESD122`) and chokes within `3–5 mm` of the connector they protect, before traces reach internal ICs.
+3. **Power & RF Subsystems**:
+   - **Isolation**: Keep switching regulators (buck/boost inductors) on the opposite corner from RF modules/antennas (`>= 10–15 mm` from tall metal/shielded inductors).
+   - **RF Keep-Out**: Place RF antennas at a board edge/corner and add an all-layer (`F.Cu`–`B.Cu`) pour keep-out Rule Area (`Ctrl+Shift+K`) matching the datasheet keep-out zone.
+   - **Switching Hot-Loop**: Keep `CIN -> SW IC -> L -> COUT` tight on `F.Cu` so high-`di/dt` current stays on the top layer without vias.
+4. **Core ICs & Critical Passives**: Place MCUs/sensors on `F.Cu` (referencing unbroken `In1.Cu` GND); rotate to minimize signal crossings (hide `GND` airwires in KiCad's Nets panel while rotating, or use `P` to pack schematic sub-circuits). Place decoupling caps at `VDD` pins with immediate GND vias, and crystals + load caps directly beside MCU clock pins with no noisy traces underneath.
+5. **General Passives & DFM**: Place pull-ups/non-critical passives on `F.Cu` where possible (reserve `B.Cu` for non-critical passives/test points), keep MLCCs `>= 1.2 mm` (`50 mil`) from `Edge.Cuts`, align polarized parts/Pin 1 consistently, and leave routing channels between blocks.
