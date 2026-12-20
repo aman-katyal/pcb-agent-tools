@@ -1468,11 +1468,11 @@ for fp in sorted(b.GetFootprints(), key=lambda f: f.GetReference()):
         bb = fp.GetBoundingBox(False, False)
         bb_str = f" bb=({{pcbnew.ToMM(bb.GetX()):.2f}},{{pcbnew.ToMM(bb.GetY()):.2f}},{{pcbnew.ToMM(bb.GetRight()):.2f}},{{pcbnew.ToMM(bb.GetBottom()):.2f}})"
     print(f"{{ref:6s}} ({{fp.GetValue():20s}}) @ ({{x:.2f}}, {{y:.2f}}) rot={{fp.GetOrientationDegrees():.0f}} layer={{fp.GetLayerName()}} fp={{fp.GetFPIDAsString()}}{{bb_str}}")
-        if refs or box:
-            for pad in sorted(fp.Pads(), key=lambda pd: (int(pd.GetNumber()) if pd.GetNumber().isdigit() else 999, pd.GetNumber())):
-                pp = pad.GetPosition()
-                sz = pad.GetSize()
-                print(f"  pad {{pad.GetNumber():2s}} [{{pad.GetNetname()}}] @ ({{pcbnew.ToMM(pp.x):.2f}}, {{pcbnew.ToMM(pp.y):.2f}}) sz=({{pcbnew.ToMM(sz.x):.2f}}x{{pcbnew.ToMM(sz.y):.2f}})")
+    if refs or box:
+        for pad in sorted(fp.Pads(), key=lambda pd: (int(pd.GetNumber()) if pd.GetNumber().isdigit() else 999, pd.GetNumber())):
+            pp = pad.GetPosition()
+            sz = pad.GetSize()
+            print(f"  pad {{pad.GetNumber():2s}} [{{pad.GetNetname()}}] @ ({{pcbnew.ToMM(pp.x):.2f}}, {{pcbnew.ToMM(pp.y):.2f}}) sz=({{pcbnew.ToMM(sz.x):.2f}}x{{pcbnew.ToMM(sz.y):.2f}})")
 """
     _run_kicad_py(script)
 

@@ -754,6 +754,150 @@ class PlacementToolsTests(unittest.TestCase):
         self.assertIn("H1", rep["hole_clearances"])
         self.assertGreater(rep["hpwl_mm"], 0.0)
 
+    def test_analyze_placement_dfm_rules(self) -> None:
+        data = self._sample_board()
+        data["fps"].extend([
+            {
+                "ref": "FID1", "value": "FID", "fpid": "Fiducial:Fiducial_1mm_Mask2mm", "layer": "F.Cu",
+                "x": 102.5, "y": 102.5, "rot": 0.0,
+                "crt": [101.5, 101.5, 103.5, 103.5], "pad_bb": [102.0, 102.0, 103.0, 103.0],
+                "bb": [101.5, 101.5, 2.0, 2.0], "pads": [["1", 102.5, 102.5, "", 0.0, False]],
+            },
+            {
+                "ref": "FID2", "value": "FID", "fpid": "Fiducial:Fiducial_1mm_Mask2mm", "layer": "F.Cu",
+                "x": 108.0, "y": 108.0, "rot": 0.0,
+                "crt": [107.0, 107.0, 109.0, 109.0], "pad_bb": [107.5, 107.5, 108.5, 108.5],
+                "bb": [107.0, 107.0, 2.0, 2.0], "pads": [["1", 108.0, 108.0, "", 0.0, False]],
+            },
+            {
+                "ref": "C9", "value": "22uF", "fpid": "Capacitor_SMD:C_0805", "layer": "F.Cu",
+                "x": 159.0, "y": 102.5, "rot": 0.0,
+                "crt": [157.5, 102.0, 160.5, 103.5], "pad_bb": [158.0, 102.2, 160.0, 103.3],
+                "bb": [157.5, 102.0, 3.0, 1.5],
+                "pads": [["1", 158.2, 102.7, "12 V", 0.0, False], ["2", 159.8, 102.7, "GND", 0.0, False]],
+            },
+            {
+                "ref": "R9", "value": "10k", "fpid": "Resistor_SMD:R_0603", "layer": "F.Cu",
+                "x": 161.5, "y": 130.0, "rot": 0.0,
+                "crt": [160.5, 129.0, 162.5, 131.0], "pad_bb": [161.0, 129.5, 162.0, 130.5],
+                "bb": [160.5, 129.0, 2.0, 2.0],
+                "pads": [["1", 161.2, 130.0, "3.3 V", 0.0, False], ["2", 161.8, 130.0, "GND", 0.0, False]],
+            },
+            {
+                "ref": "D1", "value": "LED", "fpid": "LED_SMD:LED_0603", "layer": "F.Cu",
+                "x": 140.0, "y": 140.0, "rot": 0.0,
+                "crt": [139.0, 139.0, 141.0, 141.0], "pad_bb": [139.5, 139.5, 140.5, 140.5],
+                "bb": [139.0, 139.0, 2.0, 2.0], "pads": [["1", 139.6, 140.0, "3.3 V", 0.0, False]],
+            },
+            {
+                "ref": "D2", "value": "LED", "fpid": "LED_SMD:LED_0603", "layer": "F.Cu",
+                "x": 144.0, "y": 140.0, "rot": 0.0,
+                "crt": [143.0, 139.0, 145.0, 141.0], "pad_bb": [143.5, 139.5, 144.5, 140.5],
+                "bb": [143.0, 139.0, 2.0, 2.0], "pads": [["1", 143.6, 140.0, "3.3 V", 0.0, False]],
+            },
+            {
+                "ref": "D3", "value": "LED", "fpid": "LED_SMD:LED_0603", "layer": "F.Cu",
+                "x": 148.0, "y": 140.0, "rot": 180.0,
+                "crt": [147.0, 139.0, 149.0, 141.0], "pad_bb": [147.5, 139.5, 148.5, 140.5],
+                "bb": [147.0, 139.0, 2.0, 2.0], "pads": [["1", 147.6, 140.0, "3.3 V", 0.0, False]],
+            },
+            {
+                "ref": "U5", "value": "BUCK", "fpid": "Package_TO_SOT_SMD:SOT-23-6", "layer": "F.Cu",
+                "x": 150.0, "y": 150.0, "rot": 0.0,
+                "crt": [148.0, 148.0, 152.0, 152.0], "pad_bb": [148.5, 148.5, 151.5, 151.5],
+                "bb": [148.0, 148.0, 4.0, 4.0],
+                "pads": [
+                    ["1", 149.0, 150.0, "Net-(U5-SW)", 0.0, False],
+                    ["2", 151.0, 150.0, "Net-(U5-VBST)", 0.0, False],
+                ],
+            },
+            {
+                "ref": "U3", "value": "INA237", "fpid": "Package_SO:VSSOP-10", "layer": "F.Cu",
+                "x": 156.0, "y": 150.0, "rot": 0.0,
+                "crt": [154.0, 148.0, 158.0, 152.0], "pad_bb": [154.5, 148.5, 157.5, 151.5],
+                "bb": [154.0, 148.0, 4.0, 4.0],
+                "pads": [["1", 155.0, 150.0, "SWDIO", 0.0, False]],
+            },
+        ])
+        rep = self.pt.analyze_placement(data)
+        self.assertEqual(rep["fiducial_check"]["count"], 2)
+        self.assertEqual([w["ref"] for w in rep["fiducial_check"]["edge_warnings"]], ["FID1"])
+        self.assertTrue(any("Only 2 fiducial" in m for m in rep["fiducial_check"]["spread_warnings"]))
+        self.assertEqual(rep["smd_edge_warnings"][0]["ref"], "C9")
+        self.assertEqual(rep["smd_edge_warnings"][0]["severity"], "edge-tight")
+        self.assertEqual(rep["connector_stress_warnings"], [{"conn": "J10", "ref": "R9", "pad_dist_mm": 1.2}])
+        self.assertEqual(rep["diode_orientation"]["mode_deg"], 0)
+        self.assertEqual(rep["diode_orientation"]["outliers"], [{"ref": "D3", "rot": 180}])
+        self.assertEqual(len(rep["switcher_proximity"]), 1)
+        self.assertEqual(rep["switcher_proximity"][0]["ic"], "U3")
+        self.assertAlmostEqual(rep["switcher_proximity"][0]["pad_dist_mm"], 4.0, places=2)
+        self.assertFalse(self.pt._is_switching_net("SWDIO"))
+        self.assertFalse(self.pt._is_switching_net("SWCLK"))
+        self.assertFalse(self.pt._is_switching_net("BOOT0"))
+        self.assertTrue(self.pt._is_switching_net("Net-(U5-SW)"))
+        self.assertTrue(self.pt._is_switching_net("Net-(U5-VBST)"))
+
+    def test_analyze_placement_holes_shadow_reset_crossings(self) -> None:
+        data = {
+            "board_bbox": [100.0, 100.0, 160.0, 160.0],
+            "edge_holes": [{"x": 103.0, "y": 103.0, "r": 1.6}],
+            "fps": [
+                {
+                    "ref": "J1", "value": "CONN", "fpid": "Connector:Conn_1x02", "layer": "F.Cu",
+                    "x": 110.0, "y": 110.0, "rot": 0.0,
+                    "crt": [108.0, 108.0, 112.0, 112.0], "pad_bb": [109.0, 109.0, 111.0, 111.0],
+                    "bb": [108.0, 108.0, 4.0, 4.0],
+                    "pads": [["1", 109.0, 110.0, "SIG_A", 0.8, True]],
+                },
+                {
+                    "ref": "J2", "value": "CONN", "fpid": "Connector:Conn_1x02", "layer": "F.Cu",
+                    "x": 110.0, "y": 135.0, "rot": 0.0,
+                    "crt": [108.0, 133.0, 112.0, 137.0], "pad_bb": [109.0, 134.0, 111.0, 136.0],
+                    "bb": [108.0, 133.0, 4.0, 4.0],
+                    "pads": [["1", 109.0, 135.0, "SIG_B", 0.8, True]],
+                },
+                {
+                    "ref": "FID1", "value": "FID", "fpid": "Fiducial:Fiducial_1mm", "layer": "F.Cu",
+                    "x": 113.5, "y": 110.0, "rot": 0.0,
+                    "crt": [112.5, 109.0, 114.5, 111.0], "pad_bb": [113.0, 109.5, 114.0, 110.5],
+                    "bb": [112.5, 109.0, 2.0, 2.0], "pads": [["1", 113.5, 110.0, "", 0.0, False]],
+                },
+                {
+                    "ref": "U2", "value": "MCU", "fpid": "Package_QFP:LQFP-48", "layer": "F.Cu",
+                    "x": 130.0, "y": 130.0, "rot": 0.0,
+                    "crt": [125.0, 125.0, 135.0, 135.0], "pad_bb": [126.0, 126.0, 134.0, 134.0],
+                    "bb": [125.0, 125.0, 10.0, 10.0],
+                    "pads": [
+                        ["1", 126.0, 128.0, "/NRST", 0.0, False],
+                        ["3", 126.0, 132.0, "SIG_A", 0.0, False],
+                    ],
+                },
+                {
+                    "ref": "U3", "value": "SENS", "fpid": "Package_SO:SOIC-8", "layer": "F.Cu",
+                    "x": 130.0, "y": 110.0, "rot": 0.0,
+                    "crt": [128.0, 108.0, 132.0, 112.0], "pad_bb": [129.0, 109.0, 131.0, 111.0],
+                    "bb": [128.0, 108.0, 4.0, 4.0],
+                    "pads": [["1", 129.0, 110.0, "SIG_B", 0.0, False]],
+                },
+                {
+                    "ref": "C24", "value": "100nF", "fpid": "Capacitor_SMD:C_0603", "layer": "F.Cu",
+                    "x": 106.0, "y": 106.0, "rot": 0.0,
+                    "crt": [105.0, 105.0, 107.0, 107.0], "pad_bb": [105.5, 105.5, 106.5, 106.5],
+                    "bb": [105.0, 105.0, 2.0, 2.0],
+                    "pads": [["1", 105.5, 106.0, "/NRST", 0.0, False], ["2", 106.5, 106.0, "GND", 0.0, False]],
+                },
+            ],
+        }
+        rep = self.pt.analyze_placement(data)
+        self.assertIn("EH1", rep["hole_clearances"])
+        self.assertEqual(rep["hole_clearances"]["EH1"][0]["ref"], "C24")
+        self.assertEqual(rep["fiducial_check"]["shadow_warnings"][0]["fid"], "FID1")
+        self.assertEqual(rep["fiducial_check"]["shadow_warnings"][0]["tall"], "J1")
+        self.assertEqual(rep["reset_cap_checks"][0]["kind"], "NRST")
+        self.assertEqual(rep["reset_cap_checks"][0]["cap"], "C24")
+        # SIG_A (J1->U2) and /NRST (C24->U2) both cross SIG_B (J2->U3).
+        self.assertEqual(rep["mst_crossings"]["total"], 2)
+
     def test_score_rotations_and_pair_cross(self) -> None:
         rep = self.pt.score_rotations(self._sample_board(), "U2", angles=[0, 90, 180, 270], pair_cross=("RF", "EXP"))
         self.assertEqual(len(rep["scores"]), 4)

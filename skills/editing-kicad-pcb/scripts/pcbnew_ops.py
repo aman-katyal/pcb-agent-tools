@@ -454,7 +454,7 @@ def cmd_fanout_pads(args: argparse.Namespace) -> None:
     for tr in board.GetTracks():
         if tr.Type() == pcbnew.PCB_VIA_T:
             p = tr.GetPosition()
-            obstacles.append((pcbnew.ToMM(p.x), pcbnew.ToMM(p.y), pcbnew.ToMM(tr.GetWidth()) / 2.0, tr.GetNetname()))
+            obstacles.append((pcbnew.ToMM(p.x), pcbnew.ToMM(p.y), pcbnew.ToMM(tr.GetWidth(pcbnew.F_Cu)) / 2.0, tr.GetNetname()))
 
     placed = 0
     skipped = 0
@@ -500,7 +500,7 @@ def cmd_fanout_pads(args: argparse.Namespace) -> None:
 
             via = pcbnew.PCB_VIA(board)
             via.SetPosition(pcbnew.VECTOR2I(pcbnew.FromMM(vx), pcbnew.FromMM(vy)))
-            via.SetWidth(pcbnew.FromMM(args.via_size))
+            via.SetWidth(pcbnew.F_Cu, pcbnew.FromMM(args.via_size))
             via.SetDrill(pcbnew.FromMM(args.via_drill))
             via.SetLayerPair(pcbnew.F_Cu, pcbnew.B_Cu)
             board.Add(via)

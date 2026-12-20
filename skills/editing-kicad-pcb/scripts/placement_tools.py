@@ -7,6 +7,7 @@ import argparse
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -161,6 +162,19 @@ for z in b.Zones():
     }})
 silk_texts = sum(1 for d in b.GetDrawings() if hasattr(d, "GetText") and d.GetLayer() == pcbnew.F_SilkS)
 
+edge_holes = []
+for d in b.GetDrawings():
+    if d.GetLayer() == pcbnew.Edge_Cuts and d.GetShape() == pcbnew.SHAPE_T_CIRCLE:
+        c = d.GetCenter()
+        r = pcbnew.ToMM(d.GetRadius())
+        if 0.4 <= r <= 10.0:
+            edge_holes.append({{
+                "x": round(pcbnew.ToMM(c.x), 4),
+                "y": round(pcbnew.ToMM(c.y), 4),
+                "r": round(r, 4),
+            }})
+edge_holes.sort(key=lambda h: (h["y"], h["x"]))
+
 print("__JSON_START__")
 print(json.dumps({{
     "board_bbox": [round(v, 4) for v in board_bbox],
@@ -168,6 +182,7 @@ print(json.dumps({{
     "via_count": via_count,
     "silk_text_count": silk_texts,
     "zones": zones,
+    "edge_holes": edge_holes,
     "fps": fps,
 }}))
 """
@@ -229,7 +244,11 @@ def _effective_pad_bb(fp: dict[str, Any]) -> list[float] | None:
     return [min(xs), min(ys), max(xs), max(ys)]
 
 
-def parse_holes(specs: list[str] | None, fps: list[dict[str, Any]]) -> list[tuple[str, float, float, float]]:
+def parse_holes(
+    specs: list[str] | None,
+    fps: list[dict[str, Any]],
+    edge_holes: list[dict[str, float]] | None = None,
+) -> list[tuple[str, float, float, float]]:
     if specs:
         holes = []
         for i, spec in enumerate(specs, 1):
@@ -251,6 +270,9 @@ def parse_holes(specs: list[str] | None, fps: list[dict[str, Any]]) -> list[tupl
             pads = fp.get("pads") or []
             r = max((p[4] for p in pads), default=3.2) / 2.0
             detected.append((ref, fp["x"], fp["y"], r))
+    if not detected and edge_holes:
+        for i, eh in enumerate(edge_holes, 1):
+            detected.append((f"EH{i}", float(eh["x"]), float(eh["y"]), float(eh["r"])))
     return detected
 
 
@@ -279,6 +301,121 @@ def _compute_hpwl(fps: list[dict[str, Any]], ignore_nets: set[str] | None = None
     return total, count
 
 
+_SWITCHING_NET_RE = re.compile(r"(?:^|[-_/\s(])(?:SW|LX|VBST|BST|BOOT|PH)(?:$|[-_/\s)])", re.I)
+
+
+def _is_smd_fp(fp: dict[str, Any]) -> bool:
+    pads = fp.get("pads") or []
+    return bool(pads) and all(not bool(p[5]) for p in pads if len(p) >= 6)
+
+
+def _is_switching_net(net: str) -> bool:
+    return bool(net) and bool(_SWITCHING_NET_RE.search(net))
+
+
+def _net_mst_edges(pts: list[tuple[float, float, str]]) -> list[tuple[tuple[float, float, str], tuple[float, float, str]]]:
+    if len(pts) < 2:
+        return []
+    used = {0}
+    edges = []
+    while len(used) < len(pts):
+        best = None
+        for i in used:
+            ax, ay, _ = pts[i]
+            for j in range(len(pts)):
+                if j in used:
+                    continue
+                bx, by, _ = pts[j]
+                d = math.hypot(ax - bx, ay - by)
+                if best is None or d < best[0]:
+                    best = (d, i, j)
+        assert best is not None
+        used.add(best[2])
+        edges.append((pts[best[1]], pts[best[2]]))
+    return edges
+
+
+def _segs_intersect(
+    a: tuple[float, float, str],
+    b: tuple[float, float, str],
+    c: tuple[float, float, str],
+    d: tuple[float, float, str],
+) -> bool:
+    def _ccw(p: tuple[float, float, str], q: tuple[float, float, str], r: tuple[float, float, str]) -> bool:
+        return (r[1] - p[1]) * (q[0] - p[0]) > (q[1] - p[1]) * (r[0] - p[0])
+
+    return _ccw(a, c, d) != _ccw(b, c, d) and _ccw(a, b, c) != _ccw(a, b, d)
+
+
+def _compute_mst_crossings(fps: list[dict[str, Any]]) -> dict[str, Any]:
+    nets: dict[str, dict[tuple[float, float], tuple[float, float, str]]] = defaultdict(dict)
+    for fp in fps:
+        ref = fp["ref"]
+        for p in fp.get("pads") or []:
+            net = p[3]
+            if _is_power_or_unconn(net):
+                continue
+            nets[net][(round(p[1], 2), round(p[2], 2))] = (p[1], p[2], ref)
+    all_edges: list[tuple[str, tuple[float, float, str], tuple[float, float, str]]] = []
+    for net, pt_map in nets.items():
+        pts = list(pt_map.values())
+        if len(pts) < 2:
+            continue
+        for a, b in _net_mst_edges(pts):
+            all_edges.append((net, a, b))
+    total = 0
+    per_net: Counter[str] = Counter()
+    for i in range(len(all_edges)):
+        n1, a, b = all_edges[i]
+        for j in range(i + 1, len(all_edges)):
+            n2, c, d = all_edges[j]
+            if n1 == n2 or ({a[2], b[2]} & {c[2], d[2]}):
+                continue
+            if _segs_intersect(a, b, c, d):
+                total += 1
+                per_net[n1] += 1
+                per_net[n2] += 1
+    top_nets = [{"net": n, "crossings": c} for n, c in per_net.most_common(8)]
+    return {"total": total, "top_nets": top_nets}
+
+
+def _check_reset_caps(fps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    checks = []
+    caps = [fp for fp in fps if fp["ref"].startswith("C")]
+    ics = [fp for fp in fps if fp["ref"].startswith("U")]
+    for cap in caps:
+        for cp in cap.get("pads") or []:
+            cnet = cp[3]
+            if not cnet:
+                continue
+            up = cnet.upper()
+            if "NRST" in up:
+                kind, max_mm = "NRST", 6.0
+            elif "BOOT0" in up:
+                kind, max_mm = "BOOT0", 10.0
+            else:
+                continue
+            best = (1e9, None, None)
+            for ic in ics:
+                for ip in ic.get("pads") or []:
+                    if ip[3] == cnet:
+                        d = math.hypot(cp[1] - ip[1], cp[2] - ip[2])
+                        if d < best[0]:
+                            best = (d, ic["ref"], str(ip[0]))
+            if best[1] is not None and best[0] > max_mm:
+                checks.append({
+                    "kind": kind,
+                    "cap": cap["ref"],
+                    "ic": best[1],
+                    "ic_pad": best[2],
+                    "net": cnet,
+                    "pad_dist_mm": round(best[0], 2),
+                    "max_mm": max_mm,
+                })
+    checks.sort(key=lambda e: -e["pad_dist_mm"])
+    return checks
+
+
 def analyze_placement(
     data: dict[str, Any],
     *,
@@ -287,6 +424,10 @@ def analyze_placement(
     min_gap: float = 1.0,
     edge_margin: float = 0.5,
     hole_margin: float = 5.0,
+    smd_edge_mm: float = 5.0,
+    fid_edge_mm: float = 5.0,
+    conn_stress_mm: float = 3.0,
+    switcher_clear_mm: float = 8.0,
     tall_refs: set[str] | None = None,
     ic_refs: list[str] | None = None,
     decap_ic: str | None = None,
@@ -302,7 +443,7 @@ def analyze_placement(
     fp_by_ref = {fp["ref"]: fp for fp in fps}
     refs = sorted(crts)
 
-    hole_list = holes if holes is not None else parse_holes(None, fps)
+    hole_list = holes if holes is not None else parse_holes(None, fps, data.get("edge_holes"))
     hole_refs = {h[0] for h in hole_list}
 
     bounds_warns = []
@@ -404,6 +545,141 @@ def analyze_placement(
     rmax.sort(key=lambda e: e["r_max_mm"], reverse=True)
     hpwl, net_count = _compute_hpwl(fps)
 
+    # ProtoExpress/Cadence DFM placement checks:
+    # 1. Global fiducials: count (if present), edge margin >= 5 mm, non-collinear spread.
+    fid_fps = [fp_by_ref[r] for r in refs if r.startswith("FID")]
+    fid_edge_warns = []
+    for fp in fid_fps:
+        ed = min(fp["x"] - bx0, bx1 - fp["x"], fp["y"] - by0, by1 - fp["y"])
+        if ed < fid_edge_mm:
+            fid_edge_warns.append({"ref": fp["ref"], "edge_dist_mm": round(ed, 2), "min_mm": fid_edge_mm})
+    fid_spread_warns = []
+    if 0 < len(fid_fps) < 3:
+        fid_spread_warns.append(f"Only {len(fid_fps)} fiducial(s) (recommend >= 3 in L/triangle pattern)")
+    elif len(fid_fps) >= 3:
+        pts = [(f["x"], f["y"]) for f in fid_fps]
+        max_span = max(math.hypot(a[0] - b[0], a[1] - b[1]) for i, a in enumerate(pts) for b in pts[i + 1 :])
+        max_area = 0.0
+        for i in range(len(pts)):
+            for j in range(i + 1, len(pts)):
+                for k in range(j + 1, len(pts)):
+                    x1, y1 = pts[i]
+                    x2, y2 = pts[j]
+                    x3, y3 = pts[k]
+                    area = abs((x2 - x1) * (y3 - y1) - (x3 - x1) * (y2 - y1)) / 2.0
+                    max_area = max(max_area, area)
+        if max_span < 20.0:
+            fid_spread_warns.append(f"Fiducial max span {max_span:.1f} mm < 20.0 mm")
+        if max_area < 50.0:
+            fid_spread_warns.append(f"Fiducials nearly collinear (area {max_area:.1f} mm^2 < 50.0 mm^2)")
+    fid_shadow_warns = []
+    for ffp in fid_fps:
+        fcrt = crts[ffp["ref"]]
+        for t in sorted(tall_set):
+            if t not in crts or t == ffp["ref"]:
+                continue
+            g = rect_gap(fcrt, crts[t])
+            if g < 2.5:
+                fid_shadow_warns.append({"fid": ffp["ref"], "tall": t, "crt_gap_mm": round(g, 2)})
+    fid_shadow_warns.sort(key=lambda e: e["crt_gap_mm"])
+    fiducial_check = {
+        "count": len(fid_fps),
+        "edge_warnings": fid_edge_warns,
+        "spread_warnings": fid_spread_warns,
+        "shadow_warnings": fid_shadow_warns,
+    }
+
+    # 2. Non-connector SMD courtyard clearance to board edge (5 mm general rule / <3 mm flex-tight).
+    smd_edge_warns = []
+    for ref in refs:
+        if ref.startswith(("J", "H", "FID", "TP")):
+            continue
+        fp = fp_by_ref[ref]
+        if not _is_smd_fp(fp):
+            continue
+        b = crts[ref]
+        ed = min(b[0] - bx0, bx1 - b[2], b[1] - by0, by1 - b[3])
+        if ed < smd_edge_mm:
+            smd_edge_warns.append({
+                "ref": ref,
+                "value": fp.get("value", ""),
+                "edge_dist_mm": round(ed, 2),
+                "severity": "edge-tight" if ed < 3.0 else "edge-margin",
+            })
+    smd_edge_warns.sort(key=lambda e: e["edge_dist_mm"])
+
+    # 3. Pluggable connector stress zone (non-connector SMDs < 3.0 mm pad-to-pad).
+    conn_stress_warns = []
+    conn_fps = [fp_by_ref[r] for r in refs if r.startswith("J") and (fp_by_ref[r].get("pads") or [])]
+    for cfp in conn_fps:
+        cpads = cfp["pads"]
+        for ref in refs:
+            if ref.startswith(("J", "H", "FID", "TP")):
+                continue
+            fp = fp_by_ref[ref]
+            if not _is_smd_fp(fp):
+                continue
+            md = min(math.hypot(a[1] - b[1], a[2] - b[2]) for a in cpads for b in fp["pads"])
+            if md < conn_stress_mm:
+                conn_stress_warns.append({
+                    "conn": cfp["ref"],
+                    "ref": ref,
+                    "pad_dist_mm": round(md, 2),
+                })
+    conn_stress_warns.sort(key=lambda e: e["pad_dist_mm"])
+
+    # 4. Diode/LED orientation uniformity (flag minority rotations when >= 3 diodes share a clear mode).
+    diode_fps = [fp_by_ref[r] for r in refs if r.startswith("D")]
+    diode_orientation: dict[str, Any] = {"mode_deg": None, "counts": {}, "outliers": []}
+    if len(diode_fps) >= 3:
+        dcounts = Counter(round(float(fp.get("rot", 0.0))) % 360 for fp in diode_fps)
+        mode_deg, mode_cnt = dcounts.most_common(1)[0]
+        diode_orientation["counts"] = {str(k): v for k, v in sorted(dcounts.items())}
+        if mode_cnt >= 2:
+            diode_orientation["mode_deg"] = mode_deg
+            diode_orientation["outliers"] = [
+                {"ref": fp["ref"], "rot": round(float(fp.get("rot", 0.0))) % 360}
+                for fp in diode_fps
+                if round(float(fp.get("rot", 0.0))) % 360 != mode_deg
+            ]
+
+    # 5. Switching-node / power-inductor proximity to other ICs (< switcher_clear_mm pad-to-pad).
+    sw_pads: list[tuple[str, str, float, float, str]] = []
+    sw_ics: set[str] = set()
+    for ref in refs:
+        if not ref.startswith(("U", "L")):
+            continue
+        for p in fp_by_ref[ref].get("pads") or []:
+            if _is_switching_net(p[3]):
+                sw_pads.append((ref, str(p[0]), p[1], p[2], p[3]))
+                if ref.startswith("U"):
+                    sw_ics.add(ref)
+    switcher_proximity = []
+    if sw_pads:
+        for ref in refs:
+            if not ref.startswith("U") or ref in sw_ics:
+                continue
+            upads = fp_by_ref[ref].get("pads") or []
+            if not upads:
+                continue
+            best = (1e9, None, None)
+            for sref, snum, sx, sy, snet in sw_pads:
+                for up in upads:
+                    d = math.hypot(sx - up[1], sy - up[2])
+                    if d < best[0]:
+                        best = (d, f"{sref}.{snum}({snet})", f"{ref}.{up[0]}({up[3]})")
+            if best[0] < switcher_clear_mm:
+                switcher_proximity.append({
+                    "sw_pad": best[1],
+                    "ic": ref,
+                    "ic_pad": best[2],
+                    "pad_dist_mm": round(best[0], 2),
+                })
+        switcher_proximity.sort(key=lambda e: e["pad_dist_mm"])
+
+    mst_crossings = _compute_mst_crossings(fps)
+    reset_cap_checks = _check_reset_caps(fps)
+
     return {
         "board_bbox": [round(v, 2) for v in (bx0, by0, bx1, by1)],
         "board_center": [round(cx, 2), round(cy, 2)],
@@ -417,6 +693,13 @@ def analyze_placement(
         "tall_neighbors": tall_neighbors,
         "ic_neighbors": ic_neighbors,
         "decap_distances": decap_distances,
+        "fiducial_check": fiducial_check,
+        "smd_edge_warnings": smd_edge_warns,
+        "connector_stress_warnings": conn_stress_warns,
+        "diode_orientation": diode_orientation,
+        "switcher_proximity": switcher_proximity,
+        "mst_crossings": mst_crossings,
+        "reset_cap_checks": reset_cap_checks,
         "radial_top10": rmax[:10],
         "corner_radius_mm": round(math.hypot((bx1 - bx0) / 2.0, (by1 - by0) / 2.0), 2),
     }
@@ -809,6 +1092,10 @@ def cmd_check_placement(args: argparse.Namespace) -> None:
         min_gap=args.min_gap,
         edge_margin=args.edge_margin,
         hole_margin=args.hole_margin,
+        smd_edge_mm=args.smd_edge_mm,
+        fid_edge_mm=args.fid_edge_mm,
+        conn_stress_mm=args.conn_stress_mm,
+        switcher_clear_mm=args.switcher_clear_mm,
         tall_refs=tall_refs,
         ic_refs=ic_refs,
         decap_ic=args.ic,
@@ -844,6 +1131,39 @@ def cmd_check_placement(args: argparse.Namespace) -> None:
             print(f"  Decoupling distance to {args.ic}:")
             for cap, d in rep["decap_distances"].items():
                 print(f"    {cap:5s}: {f'{d:.2f} mm' if d is not None else 'no shared net'}")
+        fc = rep["fiducial_check"]
+        if fc["edge_warnings"] or fc["spread_warnings"] or fc.get("shadow_warnings"):
+            print(f"  Fiducial checks (count={fc['count']}, min edge={args.fid_edge_mm:.1f}mm):")
+            for w in fc["edge_warnings"]:
+                print(f"    {w['ref']:5s}: edge={w['edge_dist_mm']:.2f}mm")
+            for w in fc.get("shadow_warnings", []):
+                print(f"    {w['fid']:5s}: near tall {w['tall']} crt={w['crt_gap_mm']:.2f}mm")
+            for msg in fc["spread_warnings"]:
+                print(f"    WARN : {msg}")
+        if rep["smd_edge_warnings"]:
+            print(f"  SMD edge clearance (<{args.smd_edge_mm:.1f}mm courtyard):")
+            for w in rep["smd_edge_warnings"][:12]:
+                print(f"    {w['ref']:5s} ({w['value'][:14]:14s}): edge={w['edge_dist_mm']:.2f}mm [{w['severity']}]")
+        if rep["connector_stress_warnings"]:
+            print(f"  Connector stress zone (<{args.conn_stress_mm:.1f}mm pad-to-pad):")
+            for w in rep["connector_stress_warnings"][:10]:
+                print(f"    {w['conn']:4s} <-> {w['ref']:5s}: pad={w['pad_dist_mm']:.2f}mm")
+        do = rep["diode_orientation"]
+        if do["outliers"]:
+            out_s = ", ".join(f"{o['ref']}={o['rot']}deg" for o in do["outliers"])
+            print(f"  Diode orientation outliers (mode={do['mode_deg']}deg): {out_s}")
+        if rep["switcher_proximity"]:
+            print(f"  Switcher-to-IC proximity (<{args.switcher_clear_mm:.1f}mm pad-to-pad):")
+            for w in rep["switcher_proximity"][:10]:
+                print(f"    {w['sw_pad']} <-> {w['ic_pad']}: {w['pad_dist_mm']:.2f}mm")
+        if rep.get("reset_cap_checks"):
+            print("  Reset/boot cap distance warnings:")
+            for w in rep["reset_cap_checks"]:
+                print(f"    {w['cap']:4s} -> {w['ic']}.p{w['ic_pad']} ({w['kind']}): {w['pad_dist_mm']:.2f}mm > {w['max_mm']:.1f}mm")
+        mc = rep.get("mst_crossings")
+        if mc:
+            top = ", ".join(f"{e['net']}({e['crossings']})" for e in mc["top_nets"][:5])
+            print(f"  Signal MST crossings: {mc['total']}" + (f" [{top}]" if top else ""))
         print(f"  Radial envelope (center={rep['board_center']}, corner R={rep['corner_radius_mm']:.2f}mm):")
         for e in rep["radial_top10"][:6]:
             print(f"    {e['ref']:5s}: R_max={e['r_max_mm']:.2f}mm")
@@ -1308,6 +1628,10 @@ def build_parser() -> argparse.ArgumentParser:
     cp.add_argument("--min-gap", type=float, default=1.0)
     cp.add_argument("--edge-margin", type=float, default=0.5)
     cp.add_argument("--hole-margin", type=float, default=5.0)
+    cp.add_argument("--smd-edge-mm", type=float, default=5.0)
+    cp.add_argument("--fid-edge-mm", type=float, default=5.0)
+    cp.add_argument("--conn-stress-mm", type=float, default=3.0)
+    cp.add_argument("--switcher-clear-mm", type=float, default=8.0)
     cp.add_argument("--hole", action="append", help="Override/add hole as [TAG,]x,y[,r]")
     cp.add_argument("--override-bbox", action="append", help="REF=dx0,dy0,dx1,dy1 offset from footprint origin")
     cp.add_argument("--tall", default=None, help="Comma-separated tall/header refs")
