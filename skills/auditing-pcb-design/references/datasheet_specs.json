@@ -1,0 +1,148 @@
+{
+  "meta": {
+    "description": "Source-cited datasheet specifications for deterministic PCB audit checks.",
+    "schema_version": 1
+  },
+  "parts": {
+    "BQ25798": {
+      "match_value_tokens": ["BQ25798"],
+      "match_fp_tokens": ["RQM0029A"],
+      "source": "docs/datasheets/bq25798.pdf",
+      "no_float_pins": {
+        "13": {
+          "name": "CE",
+          "reason": "BQ25798 datasheet forbids floating CE; tie LOW or pull up/down via resistor",
+          "source": "bq25798.pdf p. 5"
+        }
+      },
+      "canonical_bits": [
+        "HVDCP_EN",
+        "EN_OTG",
+        "STOP_WD_CHG",
+        "EN_CHG",
+        "AUTO_INDET_EN",
+        "WATCHDOG"
+      ],
+      "forbidden_bit_aliases": {
+        "EN_HVDCP": "HVDCP_EN"
+      },
+      "usb_dp_dn_role": "bc12_detect",
+      "usb_dp_dn_source": "bq25798.pdf pp. 4, 28-29",
+      "prog_pin": "20",
+      "ts_pin": "16",
+      "ilim_hiz_pin": "17",
+      "prog_table_ohm": {
+        "10500": "3S, 1.5 MHz",
+        "17400": "4S, 1.5 MHz"
+      },
+      "prog_source": "bq25798.pdf p. 25",
+      "ts_thresholds_pct": {
+        "VT1_RISE": 73.3,
+        "VT2_RISE": 71.1,
+        "VT3_RISE": 46.1
+      },
+      "ts_source": "bq25798.pdf pp. 13-14",
+      "por_defaults": {
+        "EN_CHG": 1,
+        "STOP_WD_CHG": 0,
+        "WATCHDOG_s": 40
+      },
+      "por_source": "bq25798.pdf pp. 65, 70, 72"
+    },
+    "INA237": {
+      "match_value_tokens": ["INA237"],
+      "match_fp_tokens": [],
+      "source": "docs/datasheets/ina237.pdf",
+      "vs_operating_v": [2.7, 5.5],
+      "vs_abs_max_v": 6.0,
+      "spec_source": "ina237.pdf p. 3"
+    },
+    "TPS2116": {
+      "match_value_tokens": ["TPS2116"],
+      "match_fp_tokens": [],
+      "source": "docs/datasheets/tps2116.pdf",
+      "vin_operating_v": [1.6, 5.5],
+      "vin_abs_max_v": 6.0,
+      "spec_source": "tps2116.pdf pp. 1, 4"
+    },
+    "ESD122": {
+      "match_value_tokens": ["ESD122"],
+      "match_fp_tokens": [],
+      "source": "docs/datasheets/esd122.pdf",
+      "vrwm_v": 3.6,
+      "vcl_5a_tlp_v": 8.4,
+      "spec_source": "esd122.pdf pp. 1, 5"
+    },
+    "TPD1E05U06": {
+      "match_value_tokens": ["TPD1E05U06"],
+      "match_fp_tokens": [],
+      "source": "docs/datasheets/tpd1e05u06.pdf",
+      "vrwm_v": 5.5,
+      "spec_source": "tpd1e05u06.pdf pp. 6-7"
+    },
+    "RFM95W": {
+      "match_value_tokens": ["RFM95W"],
+      "match_fp_tokens": [],
+      "source": "docs/datasheets/adafruit-rfm95w-lora-breakout.pdf",
+      "vin_operating_v": [3.3, 6.0],
+      "tx_peak_ma": 100,
+      "spec_source": "adafruit-rfm95w-lora-breakout.pdf pp. 7, 10"
+    },
+    "STM32C542CCT6": {
+      "match_value_tokens": ["STM32C542"],
+      "match_fp_tokens": ["LQFP48", "LQFP-48"],
+      "source": "docs/datasheets/stm32c542cct6.pdf",
+      "pin_mux_rules": [
+        {
+          "pin": "30",
+          "name": "PA9",
+          "forbidden_net_tokens": ["sda"],
+          "reason": "PA9 has NO hardware I2C1_SDA (AF9 is I2C1_SMBA); move to PB6/PB7 (AF4), PB8/PB9 (AF4), or PA11/PA12 (AF8)",
+          "source": "stm32c542cct6.pdf pp. 42, 46"
+        }
+      ],
+      "swd_pins": {
+        "34": "swdio",
+        "37": "swclk",
+        "forbidden_swclk_pin": "38",
+        "vcap_pin": "22"
+      },
+      "boot0_pin": "44"
+    },
+    "MIC5504": {
+      "match_value_tokens": ["MIC5504"],
+      "match_fp_tokens": [],
+      "source": "docs/datasheets/mic5504.pdf",
+      "abs_max_vin_v": 6.0,
+      "rec_max_vin_v": 5.5,
+      "spec_source": "mic5504.pdf p. 3"
+    },
+    "USBLC6-2SC6": {
+      "match_value_tokens": ["USBLC6"],
+      "match_fp_tokens": [],
+      "source": "docs/datasheets/usblc6-2sc6.pdf",
+      "vrm_v": 5.25,
+      "vbr_min_v": 6.0,
+      "spec_source": "usblc6-2sc6.pdf p. 2"
+    },
+    "USB4105": {
+      "match_value_tokens": ["USB4105"],
+      "match_fp_tokens": ["USB4105"],
+      "source": "docs/datasheets/usb4105-gf-a.pdf",
+      "vbus_current_max_a": 5.0,
+      "spec_source": "usb4105-gf-a.pdf p. 1"
+    },
+    "SPM4020T-1R0M-LR": {
+      "match_mpn_tokens": ["SPM4020T-1R0M-LR", "SPM4020T"],
+      "source": "docs/datasheets/tdk-spm4020t-1r0m-lr.pdf",
+      "land_pattern": {
+        "pad_w_mm": 1.65,
+        "pad_h_mm": 2.2,
+        "gap_mm": 1.65,
+        "span_mm": 4.95,
+        "tol_mm": 0.25,
+        "spec_source": "tdk-spm4020t-1r0m-lr.pdf p. 3"
+      }
+    }
+  }
+}

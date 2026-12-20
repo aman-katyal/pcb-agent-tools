@@ -3,11 +3,349 @@
 
 from __future__ import annotations
 
+import fnmatch
+import json
+import math
 import re
 from pathlib import Path
 from typing import Callable
 
 from kicad_parse import analyze_pcb, parse_pcb_footprints
+
+DATASHEET_SPECS_PATH = Path(__file__).resolve().parent.parent / "references" / "datasheet_specs.json"
+
+
+def load_datasheet_specs(path: Path | None = None) -> dict:
+    """Load source-cited datasheet specifications JSON."""
+    target = path or DATASHEET_SPECS_PATH
+    if not target.is_file():
+        return {"parts": {}}
+    return json.loads(target.read_text(encoding="utf-8"))
+
+
+def _matches_part_spec(fp: dict, spec: dict) -> bool:
+    val_up = (fp.get("value") or "").upper()
+    fp_up = (fp.get("footprint") or "").upper()
+    return any(tok.upper() in val_up for tok in spec.get("match_value_tokens", [])) or any(
+        tok.upper() in fp_up for tok in spec.get("match_fp_tokens", [])
+    )
+
+
+def _is_gnd_net(net: str) -> bool:
+    return net.upper() in ("GND", "AGND", "DGND", "GNDA")
+
+
+def _is_vdd_net(net: str) -> bool:
+    up = net.upper()
+    return up in ("3.3 V", "+3.3V", "3V3", "VDD", "VCC")
+
+
+def check_custom_dru_and_netclasses(pcb_path: Path, all_fps: list[dict] | None = None) -> list[str]:
+    """Flag dead custom_rules.kicad_dru netclass references and key power/SW/USB nets left in Default."""
+    findings: list[str] = []
+    pro_path = pcb_path.with_suffix(".kicad_pro")
+    pro: dict = {}
+    if pro_path.is_file():
+        pro = json.loads(pro_path.read_text(encoding="utf-8", errors="ignore"))
+    ns = pro.get("net_settings", {})
+    classes = {c.get("name") for c in ns.get("classes", []) if c.get("name")}
+    patterns = [
+        (p.get("pattern", ""), p.get("netclass", ""))
+        for p in ns.get("netclass_patterns", [])
+        if p.get("pattern") and p.get("netclass")
+    ]
+    assignments = ns.get("netclass_assignments") or {}
+
+    dru_path = pcb_path.parent / "custom_rules.kicad_dru"
+    if dru_path.is_file():
+        dru_text = dru_path.read_text(encoding="utf-8", errors="ignore")
+        referenced = sorted(set(re.findall(r"""NetClass\s*==\s*['"]([^'"]+)['"]""", dru_text)))
+        dead = [nc for nc in referenced if nc not in classes]
+        if dead:
+            findings.append(
+                f"WARNING: custom_rules.kicad_dru references nonexistent netclass(es) {dead} (dead DRC rule)"
+            )
+
+    if classes and all_fps is not None:
+        all_nets = sorted(
+            {
+                n
+                for fp in all_fps
+                for n in fp["pad_nets"].values()
+                if n and n != "UNCONNECTED" and not n.lower().startswith("unconnected-")
+            }
+        )
+        key_re = re.compile(
+            r"(?:^|[^A-Za-z0-9])(?:SYS_LOAD|PMID|VBAT|VBUS|GND|SW\d+|D[+-]|D_IN[+-]|USB_D[PN]|DP|DN)(?:$|[^A-Za-z0-9])",
+            re.I,
+        )
+        # Note: trailing +/- can be a boundary itself so match explicitly too
+        usb_diff_re = re.compile(r"(?:^|/|[-_])(?:D_IN|USB_)?D[+-]$", re.I)
+
+        def _assigned_class(net: str) -> str:
+            if net in assignments and assignments[net] in classes:
+                return assignments[net]
+            for pat, nc in patterns:
+                if fnmatch.fnmatchcase(net, pat) and nc in classes:
+                    return nc
+            return "Default"
+
+        unclassed = [
+            n
+            for n in all_nets
+            if (key_re.search(n) or usb_diff_re.search(n))
+            and "SENSE" not in n.upper()
+            and _assigned_class(n) == "Default"
+        ]
+        if unclassed:
+            findings.append(
+                f"WARNING: Key power/switching/USB nets fall back to 'Default' netclass ({len(unclassed)}): {unclassed[:12]}"
+            )
+    return findings
+
+
+def check_pro_design_rules(pcb_path: Path) -> list[str]:
+    """Flag permissive .kicad_pro DRC rule floors and BOM exclusion settings."""
+    pro_path = pcb_path.with_suffix(".kicad_pro")
+    if not pro_path.is_file():
+        return []
+    pro = json.loads(pro_path.read_text(encoding="utf-8", errors="ignore"))
+    findings: list[str] = []
+    rules = pro.get("board", {}).get("design_settings", {}).get("rules", {})
+    mhc = rules.get("min_hole_clearance")
+    if mhc is not None and float(mhc) < 0.25 - 1e-6:
+        findings.append(
+            f"WARNING: {pro_path.name} min_hole_clearance={mhc}mm (<0.25mm recommended floor)"
+        )
+    maw = rules.get("min_via_annular_width")
+    if maw is not None and float(maw) < 0.15 - 1e-6:
+        findings.append(
+            f"WARNING: {pro_path.name} min_via_annular_width={maw}mm (<0.15mm JLCPCB 4L safe floor)"
+        )
+    bom_s = pro.get("schematic", {}).get("bom_settings", {})
+    if bom_s.get("exclude_dnp") is False:
+        findings.append(
+            f"WARNING: {pro_path.name} schematic.bom_settings.exclude_dnp is false (DNP parts may enter BOM)"
+        )
+    if bom_s.get("include_excluded_from_bom") is True:
+        findings.append(
+            f"WARNING: {pro_path.name} schematic.bom_settings.include_excluded_from_bom is true"
+        )
+    return findings
+
+
+def check_unreferenced_headers(all_fps: list[dict]) -> list[str]:
+    """Flag J* digital bus headers (>=2 pins) that carry bus signals with no GND reference pin."""
+    bus_re = re.compile(r"(?:^|[^A-Za-z0-9])(SDA\d*|SCL\d*|MOSI|MISO|SCK|NSS|TXD?|RXD?|CAN[HL]?)(?:$|[^A-Za-z0-9])", re.I)
+    findings: list[str] = []
+    for fp in all_fps:
+        ref = fp.get("ref", "")
+        if not ref.startswith("J"):
+            continue
+        nets = [n for n in fp["pad_nets"].values() if n and n != "UNCONNECTED" and not n.lower().startswith("unconnected-")]
+        if len(nets) < 2:
+            continue
+        bus_nets = sorted({n for n in nets if bus_re.search(n)})
+        if bus_nets and not any(_is_gnd_net(n) for n in nets):
+            findings.append(
+                f"WARNING: {ref} ({fp.get('value', '')}) carries bus nets {bus_nets} with no GND return pin"
+            )
+    return findings
+
+
+def check_nrst_pullup(all_fps: list[dict]) -> list[str]:
+    """Flag STM32/LQFP-48 MCUs whose NRST net lacks a pull-up resistor to a VDD/3.3V rail."""
+    res_pairs: list[tuple[str, set[str]]] = []
+    for fp in all_fps:
+        if fp.get("ref", "").startswith("R"):
+            rnets = {n for n in fp["pad_nets"].values() if n and n != "UNCONNECTED"}
+            res_pairs.append((fp["ref"], rnets))
+
+    findings: list[str] = []
+    for fp in all_fps:
+        ref = fp.get("ref", "")
+        fp_low = fp.get("footprint", "").lower()
+        val_low = fp.get("value", "").lower()
+        if not ("lqfp48" in fp_low or "lqfp-48" in fp_low or "stm32" in val_low):
+            continue
+        nrst_net = ""
+        for pnum, pnet in fp["pad_nets"].items():
+            pfunc = fp.get("pad_funcs", {}).get(pnum, "").upper()
+            if pnet and pnet != "UNCONNECTED" and ("NRST" in pfunc or "NRST" in pnet.upper()):
+                nrst_net = pnet
+                break
+        if not nrst_net:
+            continue
+        has_pullup = any(nrst_net in rnets and any(_is_vdd_net(n) for n in rnets) for _r, rnets in res_pairs)
+        if not has_pullup:
+            findings.append(
+                f"WARNING: {ref} NRST net {nrst_net!r} has no external pull-up resistor to VDD/3.3V"
+            )
+    return findings
+
+
+def _parse_res_value_ohm(val: str) -> float | None:
+    s = val.strip().replace("\u2126", "").replace("\u03c9", "").replace("\u03a9", "")
+    m = re.match(r"^(\d+(?:\.\d+)?)\s*([kKmMrR])?(?:ohm)?$", s)
+    if not m:
+        return None
+    num = float(m.group(1))
+    unit = (m.group(2) or "").lower()
+    if unit == "k":
+        return num * 1e3
+    if unit == "m":
+        return num * 1e6
+    return num
+
+
+def check_bq25798_configuration(all_fps: list[dict], specs: dict | None = None) -> list[str]:
+    """Deterministic BQ25798 config checks: PROG resistor, ILIM_HIZ tied to REGN, TS divider vs VT1-VT3, and POR watchdog."""
+    spec = ((specs or {}).get("parts") or {}).get("BQ25798") or {}
+    if not spec:
+        return []
+    prog_pin = str(spec.get("prog_pin", "20"))
+    ts_pin = str(spec.get("ts_pin", "16"))
+    ilim_pin = str(spec.get("ilim_hiz_pin", "17"))
+    prog_table = {float(k): v for k, v in (spec.get("prog_table_ohm") or {}).items()}
+    ts_thr = spec.get("ts_thresholds_pct") or {}
+    por = spec.get("por_defaults") or {}
+
+    resistors = [fp for fp in all_fps if fp.get("ref", "").startswith("R")]
+    findings: list[str] = []
+
+    for fp in all_fps:
+        if not _matches_part_spec(fp, spec):
+            continue
+        ref = fp["ref"]
+        pns = fp["pad_nets"]
+
+        # 1. PROG resistor (pin 20)
+        prog_net = pns.get(prog_pin, "")
+        if prog_net and prog_net != "UNCONNECTED":
+            prog_rs = [r for r in resistors if prog_net in r["pad_nets"].values()]
+            if not prog_rs:
+                findings.append(f"WARNING: {ref} PROG (pin {prog_pin}) net {prog_net!r} has no programming resistor ({spec.get('prog_source', '')})")
+            else:
+                for r in prog_rs:
+                    ohm = _parse_res_value_ohm(r.get("value", ""))
+                    if ohm is None:
+                        continue
+                    matched = next((label for k, label in prog_table.items() if abs(ohm - k) / k <= 0.03), None)
+                    if matched:
+                        findings.append(f"NOTE: {ref} PROG ({r['ref']}={r['value']}) sets {matched} ({spec.get('prog_source', '')})")
+                    else:
+                        findings.append(f"WARNING: {ref} PROG ({r['ref']}={r['value']}) does not match verified table entries {sorted(prog_table)} ({spec.get('prog_source', '')})")
+
+        # 2. ILIM_HIZ (pin 17) tied directly to REGN
+        ilim_net = pns.get(ilim_pin, "")
+        if ilim_net and "REGN" in ilim_net.upper():
+            findings.append(
+                f"WARNING: {ref} ILIM_HIZ (pin {ilim_pin}) is tied directly to {ilim_net!r} (no hardware input current limit clamp; bq25798.pdf p. 5)"
+            )
+
+        # 3. TS resistor divider (pin 16) vs VT1_RISE/VT2_RISE/VT3_RISE (Semitec 103AT-2 B=3435K)
+        ts_net = pns.get(ts_pin, "")
+        if ts_net and ts_net != "UNCONNECTED" and ts_thr:
+            r_top = r_bot = None
+            for r in resistors:
+                rnets = set(r["pad_nets"].values())
+                if ts_net not in rnets:
+                    continue
+                other = next((n for n in rnets if n != ts_net), "")
+                ohm = _parse_res_value_ohm(r.get("value", ""))
+                if ohm is None:
+                    continue
+                if "REGN" in other.upper():
+                    r_top = (r["ref"], ohm)
+                elif _is_gnd_net(other):
+                    r_bot = (r["ref"], ohm)
+            if r_top and r_bot:
+                def _ntc_ohm(temp_c: float) -> float:
+                    return 10000.0 * math.exp(3435.0 * (1.0 / (temp_c + 273.15) - 1.0 / 298.15))
+
+                def _ratio_pct(temp_c: float) -> float:
+                    r_p = (r_bot[1] * _ntc_ohm(temp_c)) / (r_bot[1] + _ntc_ohm(temp_c))
+                    return 100.0 * r_p / (r_top[1] + r_p)
+
+                p0, p5, p45 = _ratio_pct(0.0), _ratio_pct(5.0), _ratio_pct(45.0)
+                if "VT3_RISE" in ts_thr and abs(p45 - float(ts_thr["VT3_RISE"])) > 1.0:
+                    findings.append(
+                        f"WARNING: {ref} TS divider ({r_top[0]}={r_top[1]:g}, {r_bot[0]}={r_bot[1]:g}) gives 0C={p0:.2f}%, 5C={p5:.2f}%, 45C={p45:.2f}% (ideal 103AT-2 B=3435K) vs VT3_RISE={ts_thr['VT3_RISE']}% ({spec.get('ts_source', '')})"
+                    )
+
+        # 4. POR watchdog charging hazard reminder
+        if por:
+            findings.append(
+                f"NOTE: {ref} POR defaults EN_CHG={por.get('EN_CHG')}, STOP_WD_CHG={por.get('STOP_WD_CHG')}, WATCHDOG={por.get('WATCHDOG_s')}s — firmware must explicitly manage watchdog/charge enable ({spec.get('por_source', '')})"
+            )
+
+    return findings
+
+
+def check_usbc_cc_protection(all_fps: list[dict]) -> list[str]:
+    """Flag USB-C receptacles whose CC1/CC2 pins lack MCU/IC monitoring or ESD/TVS clamping."""
+    esd_tokens = ("ESD122", "USBLC6", "TPD1E", "SMAJ", "PESD", "PRTR", "TVS")
+    findings: list[str] = []
+    for fp in all_fps:
+        ref = fp.get("ref", "")
+        if not ref.startswith("J"):
+            continue
+        fp_up = fp.get("footprint", "").upper()
+        val_up = fp.get("value", "").upper()
+        if "USB_C" not in fp_up and "USB4105" not in fp_up and "USB_C" not in val_up:
+            continue
+        cc_nets: set[str] = set()
+        for pnum, pnet in fp["pad_nets"].items():
+            pfunc = fp.get("pad_funcs", {}).get(pnum, "").upper()
+            if pnet and pnet != "UNCONNECTED" and ("CC1" in pfunc or "CC2" in pfunc or "CC1" in pnet.upper() or "CC2" in pnet.upper()):
+                cc_nets.add(pnet)
+        if not cc_nets:
+            continue
+        monitored = False
+        esd_protected = False
+        for other in all_fps:
+            oref = other.get("ref", "")
+            if oref == ref or oref.startswith("R"):
+                continue
+            onets = set(other["pad_nets"].values())
+            if not (onets & cc_nets):
+                continue
+            oval = other.get("value", "").upper()
+            ofp = other.get("footprint", "").upper()
+            if any(tok in oval or tok in ofp for tok in esd_tokens):
+                esd_protected = True
+            elif oref.startswith(("U", "LDO")) or "MICROCONTROLLER" in oref.upper():
+                monitored = True
+        if not monitored:
+            findings.append(f"NOTE: {ref} CC1/CC2 nets {sorted(cc_nets)} are Rd-only (no MCU/charger monitoring of native USB-C Rp current)")
+        if not esd_protected:
+            findings.append(f"WARNING: {ref} CC1/CC2 nets {sorted(cc_nets)} have no ESD/TVS clamp device")
+    return findings
+
+
+def check_power_entry_protection(all_fps: list[dict]) -> list[str]:
+    """Flag 2-pin external power connectors on battery/SYS/12V rails with no fuse, diode/TVS, or FET on the net."""
+    prot_nets: set[str] = {
+        n
+        for fp in all_fps
+        if fp.get("ref", "").startswith(("F", "D", "Q", "TVS"))
+        for n in fp["pad_nets"].values()
+        if n and n != "UNCONNECTED"
+    }
+    pwr_re = re.compile(r"(?:^|[^A-Za-z0-9])(?:12\s*V|VBAT|BAT|SYS_LOAD)(?:$|[^A-Za-z0-9])", re.I)
+    findings: list[str] = []
+    for fp in all_fps:
+        ref = fp.get("ref", "")
+        fp_low = fp.get("footprint", "").lower()
+        if not (ref.startswith("J") and ("0436500200" in fp_low or "43650-0200" in fp_low)):
+            continue
+        nets = [n for n in fp["pad_nets"].values() if n and n != "UNCONNECTED" and not _is_gnd_net(n)]
+        for net in sorted(set(nets)):
+            if pwr_re.search(net) and net not in prot_nets:
+                findings.append(
+                    f"WARNING: {ref} power entry net {net!r} has no on-board fuse (F*), diode/TVS (D*), or reverse-polarity FET (Q*)"
+                )
+    return findings
 
 
 def audit_schematics_and_bom(board_dir: Path, bom_parts: dict[str, tuple[str, str]]) -> dict:
@@ -50,9 +388,11 @@ def _parse_cap_uf(val: str) -> float | None:
 
 
 def audit_electrical_design(pcb_path: Path, bom_parts: dict[str, tuple[str, str]]) -> dict:
-    """Deterministic checks: STM32 LQFP-48 SWD/BOOT0/VCAP pins, 0603 HV MLCC derating, and connectors."""
+    """Deterministic checks: datasheet specs, STM32 LQFP-48 pins, rules/netclasses, headers, NRST, and connectors."""
     findings: list[str] = []
     connectors: dict[str, dict[str, str]] = {}
+    specs = load_datasheet_specs()
+    spec_parts = specs.get("parts", {})
     all_fps = parse_pcb_footprints(pcb_path)
     resistor_nets: set[str] = {
         n
@@ -81,19 +421,23 @@ def audit_electrical_design(pcb_path: Path, bom_parts: dict[str, tuple[str, str]
                 findings.append(f"FATAL: {ref} SWCLK is wired to pin 38 (PA15) instead of pin 37 (PA14) — MCU unprogrammable!")
             if not p22 or p22.startswith("unconnected"):
                 findings.append(f"CRITICAL: {ref} pin 22 (VCAP) is unconnected")
-            p30 = pad_nets.get("30", "")
-            if "sda" in p30.lower():
-                findings.append(
-                    f"CRITICAL: {ref} pin 30 (PA9) is wired to {p30!r}, but PA9 has NO hardware I2C1_SDA (AF9 is I2C1_SMBA) — move to PB6/PB7 (AF4), PB8/PB9 (AF4), or PA11/PA12 (AF8)"
-                )
 
-        # 1b. BQ25798 CE (pin 13) must not float (datasheet p. 5)
-        if "bq25798" in fp["value"].lower() or "rqm0029a" in fp_low:
-            ce_net = pad_nets.get("13", "")
-            if ce_net and ce_net != "UNCONNECTED" and ce_net not in resistor_nets:
-                findings.append(
-                    f"WARNING: {ref} pin 13 (CE) net {ce_net!r} has no pull-up/pull-down resistor (BQ25798 datasheet forbids floating CE)"
-                )
+        # 1b. Data-driven datasheet pin checks (no_float_pins, pin_mux_rules)
+        for _part_name, pspec in spec_parts.items():
+            if not _matches_part_spec(fp, pspec):
+                continue
+            for pnum, info in (pspec.get("no_float_pins") or {}).items():
+                pnet = pad_nets.get(pnum, "")
+                if pnet and pnet != "UNCONNECTED" and pnet not in resistor_nets:
+                    findings.append(
+                        f"WARNING: {ref} pin {pnum} ({info['name']}) net {pnet!r} has no pull-up/pull-down resistor ({info['reason']}; {info['source']})"
+                    )
+            for rule in pspec.get("pin_mux_rules") or []:
+                pnet = pad_nets.get(rule["pin"], "")
+                if any(tok.lower() in pnet.lower() for tok in rule.get("forbidden_net_tokens", [])):
+                    findings.append(
+                        f"CRITICAL: {ref} pin {rule['pin']} ({rule['name']}) is wired to {pnet!r} — {rule['reason']} ({rule['source']})"
+                    )
 
         # 2. BOOT0 cap tied to 3.3V check & 0603 HV MLCC derating check
         if ref.startswith("C"):
@@ -117,7 +461,24 @@ def audit_electrical_design(pcb_path: Path, bom_parts: dict[str, tuple[str, str]
                     f"CRITICAL: {ref} ({fp_name}) has Pin 1=GND, Pin 2={pad_nets.get('2')} — team standard is Pin 1=+V, Pin 2=GND"
                 )
 
-    return {"findings": findings, "connectors": connectors}
+    rule_findings = check_custom_dru_and_netclasses(pcb_path, all_fps) + check_pro_design_rules(pcb_path)
+    config_findings = check_bq25798_configuration(all_fps, specs) + check_usbc_cc_protection(all_fps)
+    header_findings = check_unreferenced_headers(all_fps)
+    nrst_findings = check_nrst_pullup(all_fps)
+    protection_findings = check_power_entry_protection(all_fps)
+    findings.extend(header_findings)
+    findings.extend(nrst_findings)
+    findings.extend(protection_findings)
+
+    return {
+        "findings": findings,
+        "connectors": connectors,
+        "rule_findings": rule_findings,
+        "config_findings": config_findings,
+        "header_findings": header_findings,
+        "nrst_findings": nrst_findings,
+        "protection_findings": protection_findings,
+    }
 
 
 def audit_cross_board(

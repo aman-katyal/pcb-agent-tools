@@ -311,8 +311,23 @@ def check_non_octilinear(segments: list[dict], tol_deg: float = 2.5, min_len_mm:
     return hits
 
 
-def check_diff_pairs(segments: list[dict], vias: list[dict]) -> list[dict]:
-    """Pair *DP*/*DN* and *D+*/*D-* nets and report length skew and via/layer asymmetry."""
+def _outer_dielectric_mm(pcb_text: str) -> float | None:
+    """Extract outer prepreg/dielectric thickness (dielectric 1) in mm from a KiCad stackup block."""
+    m = re.search(r'\(layer\s+"dielectric\s+1".*?\(thickness\s+([-\d.]+)\)', pcb_text, re.S)
+    if not m:
+        return None
+    val = float(m.group(1))
+    return val if val > 0 else None
+
+
+def check_diff_pairs(
+    segments: list[dict],
+    vias: list[dict],
+    pads: list[dict] | None = None,
+    non_hs_nets: set[str] | None = None,
+    dielectric_h_mm: float | None = None,
+) -> list[dict]:
+    """Pair *DP*/*DN* and *D+*/*D-* nets and report skew, symmetry, intruders, and 2W/2H geometry (Sec. 3.5.7)."""
     nets = {s["net"] for s in segments if s["net"]}
     pairs: list[tuple[str, str]] = []
     seen: set[str] = set()
@@ -324,25 +339,174 @@ def check_diff_pairs(segments: list[dict], vias: list[dict]) -> list[dict]:
             pairs.append((n, cand))
             seen.update((n, cand))
 
-    def stats(net: str) -> tuple[float, int, list[str]]:
+    def stats(net: str) -> tuple[float, int, list[str], list[dict]]:
         segs = [s for s in segments if s["net"] == net]
         length = sum(math.hypot(s["x2"] - s["x1"], s["y2"] - s["y1"]) for s in segs)
         vc = sum(1 for v in vias if v["net"] == net)
         lays = sorted({s["layer"] for s in segs})
-        return round(length, 2), vc, lays
+        return round(length, 2), vc, lays, segs
 
-    return [
-        {
+    def scan_parallel(
+        pos_net: str, neg_net: str, psegs: list[dict], nsegs: list[dict]
+    ) -> tuple[list[dict], float | None, bool]:
+        cands: list[dict] = []
+        for v in vias:
+            if v.get("net") not in (pos_net, neg_net):
+                cands.append({"kind": "via", "net": v.get("net", ""), "x": v["x"], "y": v["y"]})
+        for pd in pads or []:
+            if pd.get("net") not in (pos_net, neg_net):
+                cands.append({"kind": f"pad:{pd.get('ref', '')}.{pd.get('pad', '')}", "net": pd.get("net", ""), "x": pd["x"], "y": pd["y"]})
+        hits: list[dict] = []
+        seen_hit: set[tuple[str, float, float]] = set()
+        max_gap: float | None = None
+        gap_exceeds = False
+        for sp in psegs:
+            dxp, dyp = sp["x2"] - sp["x1"], sp["y2"] - sp["y1"]
+            lp = math.hypot(dxp, dyp)
+            if lp < 0.2:
+                continue
+            ux, uy = dxp / lp, dyp / lp
+            wp = float(sp.get("width", 0.0))
+            for sn in nsegs:
+                if sn["layer"] != sp["layer"]:
+                    continue
+                dxn, dyn = sn["x2"] - sn["x1"], sn["y2"] - sn["y1"]
+                ln = math.hypot(dxn, dyn)
+                if ln < 0.2:
+                    continue
+                if abs((dxp * dxn + dyp * dyn) / (lp * ln)) < 0.95:
+                    continue
+                d_n = (sn["x1"] - sp["x1"]) * (-uy) + (sn["y1"] - sp["y1"]) * ux
+                if not (0.2 <= abs(d_n) <= 2.5):
+                    continue
+                t0_n = (sn["x1"] - sp["x1"]) * ux + (sn["y1"] - sp["y1"]) * uy
+                t1_n = (sn["x2"] - sp["x1"]) * ux + (sn["y2"] - sp["y1"]) * uy
+                ov0, ov1 = max(0.0, min(t0_n, t1_n)), min(lp, max(t0_n, t1_n))
+                if ov1 - ov0 < 0.2:
+                    continue
+                wn = float(sn.get("width", 0.0))
+                edge_gap = max(0.0, abs(d_n) - 0.5 * (wp + wn))
+                avg_w = 0.5 * (wp + wn)
+                if max_gap is None or edge_gap > max_gap:
+                    max_gap = edge_gap
+                if avg_w > 0 and edge_gap > 2.0 * avg_w + 1e-6:
+                    gap_exceeds = True
+                if not cands:
+                    continue
+                lo_d, hi_d = (0.0, d_n) if d_n > 0 else (d_n, 0.0)
+                for c in cands:
+                    tc = (c["x"] - sp["x1"]) * ux + (c["y"] - sp["y1"]) * uy
+                    dc = (c["x"] - sp["x1"]) * (-uy) + (c["y"] - sp["y1"]) * ux
+                    if ov0 <= tc <= ov1 and lo_d < dc < hi_d:
+                        key = (c["kind"], round(c["x"], 2), round(c["y"], 2))
+                        if key in seen_hit:
+                            continue
+                        seen_hit.add(key)
+                        hits.append({**c, "x": round(c["x"], 2), "y": round(c["y"], 2)})
+        return hits, (round(max_gap, 3) if max_gap is not None else None), gap_exceeds
+
+    out: list[dict] = []
+    bc12_nets = non_hs_nets or set()
+    for p, n in pairs:
+        lp, vp, lay_p, psegs = stats(p)
+        ln, vn, lay_n, nsegs = stats(n)
+        sig_class = "bc12_detect" if (p in bc12_nets or n in bc12_nets) else "high_speed"
+        intruders, max_gap_mm, gap_exceeds_2w = scan_parallel(p, n, psegs, nsegs)
+        max_w = max((float(s.get("width", 0.0)) for s in psegs + nsegs), default=0.0)
+        width_exceeds_2h = bool(
+            dielectric_h_mm is not None and dielectric_h_mm > 0 and max_w > 2.0 * dielectric_h_mm + 1e-6
+        )
+        out.append({
             "pos_net": p, "neg_net": n,
             "pos_len_mm": lp, "neg_len_mm": ln,
             "skew_mm": round(abs(lp - ln), 2),
             "pos_vias": vp, "neg_vias": vn,
             "pos_layers": lay_p, "neg_layers": lay_n,
-        }
-        for p, n in pairs
-        for lp, vp, lay_p in [stats(p)]
-        for ln, vn, lay_n in [stats(n)]
-    ]
+            "layer_mismatch": lay_p != lay_n,
+            "via_mismatch": vp != vn,
+            "intruders": intruders,
+            "max_gap_mm": max_gap_mm,
+            "max_width_mm": round(max_w, 3),
+            "gap_exceeds_2w": gap_exceeds_2w,
+            "width_exceeds_2h": width_exceeds_2h,
+            "signal_class": sig_class,
+        })
+    return out
+
+
+def check_tee_stubs(
+    segments: list[dict],
+    pads: list[dict] | None = None,
+    high_speed_nets: set[str] | None = None,
+    max_stub_mm: float = 2.0,
+) -> list[dict]:
+    """Flag tee-branch stubs > max_stub_mm on high-speed nets (Sec. 7.2.3 & 7.3.1.4)."""
+    def snap(x: float, y: float) -> tuple[int, int]:
+        return (round(x * 1000), round(y * 1000))
+
+    pad_map: dict[tuple[str, int, int], str] = {}
+    for pd in pads or []:
+        net = pd.get("net", "")
+        if net:
+            pad_map[(net, *snap(pd["x"], pd["y"]))] = f"{pd.get('ref', '')}.{pd.get('pad', '')}"
+
+    by_net: dict[str, list[dict]] = defaultdict(list)
+    for s in segments:
+        net = s.get("net", "")
+        if not net:
+            continue
+        if high_speed_nets is not None and net not in high_speed_nets:
+            continue
+        by_net[net].append(s)
+
+    hits: list[dict] = []
+    for net, segs in sorted(by_net.items()):
+        adj: dict[tuple[str, int, int], list[tuple[tuple[str, int, int], float]]] = defaultdict(list)
+        for s in segs:
+            u = (s["layer"], *snap(s["x1"], s["y1"]))
+            v = (s["layer"], *snap(s["x2"], s["y2"]))
+            if u == v:
+                continue
+            length = math.hypot(s["x2"] - s["x1"], s["y2"] - s["y1"])
+            adj[u].append((v, length))
+            adj[v].append((u, length))
+
+        for jnode, nbrs in adj.items():
+            if len(nbrs) < 3:
+                continue
+            branches: list[tuple[float, tuple[str, int, int], bool]] = []
+            for nxt, first_len in nbrs:
+                prev = jnode
+                cur = nxt
+                total = first_len
+                visited = {jnode, cur}
+                while len(adj[cur]) == 2:
+                    opts = [(nn, sl) for nn, sl in adj[cur] if nn != prev]
+                    if not opts:
+                        break
+                    nn, sl = opts[0]
+                    if nn in visited:
+                        break
+                    visited.add(nn)
+                    total += sl
+                    prev, cur = cur, nn
+                is_leaf = len(adj[cur]) == 1
+                branches.append((total, cur, is_leaf))
+
+            # Top 2 longest branches form the main trunk; remaining leaf branches are tee stubs.
+            branches.sort(key=lambda b: b[0], reverse=True)
+            for blen, end_node, is_leaf in branches[2:]:
+                if is_leaf and blen > max_stub_mm:
+                    end_label = pad_map.get((net, end_node[1], end_node[2]), "dangling")
+                    hits.append({
+                        "net": net,
+                        "layer": jnode[0],
+                        "x": round(jnode[1] / 1000.0, 2),
+                        "y": round(jnode[2] / 1000.0, 2),
+                        "stub_len_mm": round(blen, 2),
+                        "end": end_label,
+                    })
+    return hits
 
 
 def check_via_in_pad(smd_pads: list[dict], vias: list[dict], tol_mm: float = 0.25) -> list[dict]:
@@ -453,11 +617,15 @@ def check_return_vias(
 def check_copper_balance(zones: list[dict], segments: list[dict], outline_area_mm2: float) -> dict:
     """Estimate copper % per layer from filled zones + trace areas and flag outer-layer imbalance."""
     if outline_area_mm2 <= 0:
-        return {"by_layer_pct": {}, "outer_imbalance_pct": 0.0, "warnings": []}
+        return {"by_layer_pct": {}, "pour_nets_by_layer": {}, "outer_imbalance_pct": 0.0, "warnings": []}
     area_by_layer: dict[str, float] = defaultdict(float)
+    pour_nets: dict[str, set[str]] = defaultdict(set)
     for z in zones:
+        znet = z.get("net", "")
         for lay, area in z.get("filled_area_mm2", {}).items():
             area_by_layer[lay] += area
+            if znet and area > 0:
+                pour_nets[lay].add(znet)
     for s in segments:
         area_by_layer[s["layer"]] += math.hypot(s["x2"] - s["x1"], s["y2"] - s["y1"]) * s["width"]
 
@@ -470,7 +638,12 @@ def check_copper_balance(zones: list[dict], segments: list[dict], outline_area_m
         warnings.append(f"B.Cu copper density is very low ({b_pct}% vs F.Cu {f_pct}%) — consider a stitched B.Cu GND pour for bow/twist & EMI")
     elif imbalance > 25.0:
         warnings.append(f"Outer-layer copper imbalance {imbalance}% (F.Cu {f_pct}% vs B.Cu {b_pct}%)")
-    return {"by_layer_pct": pct, "outer_imbalance_pct": imbalance, "warnings": warnings}
+    return {
+        "by_layer_pct": pct,
+        "pour_nets_by_layer": {lay: sorted(ns) for lay, ns in sorted(pour_nets.items())},
+        "outer_imbalance_pct": imbalance,
+        "warnings": warnings,
+    }
 
 
 def check_fcu_gnd_pour(zones: list[dict], outline_area_mm2: float, min_pct: float = 30.0) -> list[dict]:
@@ -1381,7 +1554,34 @@ def collect_layout_findings(lq: dict) -> list[dict]:
         out.append({"check": "collinear_chains", "kind": "collinear_chain", "severity": "note", "net": item["net"], "layer": item["layer"], "x": item["x"], "y": item["y"], "message": f"{item['pairs']} collinear chained pair(s)"})
     for item in lq.get("close_via_pairs", []):
         out.append({"check": "close_via_pairs", "kind": "close_via_pair", "severity": "note", "net": item["net"], "layer": "F.Cu/B.Cu", "x": item["x"], "y": item["y"], "message": f"Via pair {item['dist_mm']}mm apart"})
+    for item in lq.get("tee_stubs", []):
+        out.append({"check": "tee_stubs", "kind": "tee_stub", "severity": "warning", "net": item["net"], "layer": item["layer"], "x": item["x"], "y": item["y"], "message": f"Tee stub {item['stub_len_mm']}mm ending at {item['end']}"})
     return out
+
+
+def _detect_bc12_only_usb_nets(all_pads: list[dict], pcb_text: str) -> set[str]:
+    """Identify USB D+/D- nets wired only to a BC1.2 charger IC (e.g. BQ25798) and not an MCU USB peripheral."""
+    bc12_refs: set[str] = set()
+    mcu_refs: set[str] = set()
+    for blk in extract_sexpr_blocks(pcb_text, "footprint"):
+        rm = re.search(r'\(property\s+"Reference"\s+"([^"]+)"', blk)
+        vm = re.search(r'\(property\s+"Value"\s+"([^"]+)"', blk)
+        fm = re.match(r'\(footprint\s+"([^"]+)"', blk)
+        if not rm:
+            continue
+        ref = rm.group(1)
+        val_up = (vm.group(1) if vm else "").upper()
+        fp_up = (fm.group(1) if fm else "").upper()
+        if "BQ25798" in val_up or "RQM0029A" in fp_up:
+            bc12_refs.add(ref)
+        if "STM32" in val_up or "LQFP" in fp_up:
+            mcu_refs.add(ref)
+    if not bc12_refs:
+        return set()
+    bc12_nets = {p["net"] for p in all_pads if p["ref"] in bc12_refs and p.get("net")}
+    mcu_nets = {p["net"] for p in all_pads if p["ref"] in mcu_refs and p.get("net")}
+    usb_re = re.compile(r"(?:D\+|D-|DP|DN)$", re.I)
+    return {n for n in (bc12_nets - mcu_nets) if usb_re.search(n)}
 
 
 def audit_layout_quality(pcb_path: Path) -> dict:
@@ -1389,12 +1589,15 @@ def audit_layout_quality(pcb_path: Path) -> dict:
     text = pcb_path.read_text(encoding="utf-8", errors="ignore")
     geom = parse_pcb_geometry(pcb_path)
     roles = classify_board_nets(geom, pcb_path)
+    bc12_nets = _detect_bc12_only_usb_nets(geom["all_pads"], text)
+    diel_h = _outer_dielectric_mm(text)
     graph = build_copper_graph(geom["zones"], geom["segments"], geom["vias"], geom["all_pads"])
     res = {
         "acute_angles": check_acute_angles(geom["segments"], vias=geom["vias"], pads=geom["smd_pads"]),
         "right_angles": check_right_angles(geom["segments"], vias=geom["vias"], pads=geom["smd_pads"]),
         "non_octilinear": check_non_octilinear(geom["segments"]),
-        "diff_pairs": check_diff_pairs(geom["segments"], geom["vias"]),
+        "diff_pairs": check_diff_pairs(geom["segments"], geom["vias"], pads=geom["all_pads"], non_hs_nets=bc12_nets, dielectric_h_mm=diel_h),
+        "tee_stubs": check_tee_stubs(geom["segments"], pads=geom["all_pads"], high_speed_nets=roles["high_speed"]),
         "via_in_pad": check_via_in_pad(geom["smd_pads"], geom["vias"]),
         "power_polygons": check_power_polygons(geom["zones"], geom["segments"], high_power_nets=roles["high_power"]),
         "power_pour_bridges": check_power_pour_bridges(geom["zones"], geom["segments"], high_power_nets=roles["high_power"]),

@@ -454,6 +454,9 @@ def build_check_run() -> CheckRun:
             for violation in hygiene.check_audit_file(REPO_ROOT, rel):
                 violations += 1
                 run.fail(f"{rel}:{violation['line']} {violation['rule']} - {violation['message']}")
+            if hasattr(hygiene, "check_audit_summary_drift"):
+                for drift in hygiene.check_audit_summary_drift(REPO_ROOT, rel):
+                    run.warn(f"{rel}: {drift['rule']} - {drift['message']}")
         if audit_docs and not violations:
             run.ok(f"audit-report hygiene clean ({len(audit_docs)} report(s))")
 

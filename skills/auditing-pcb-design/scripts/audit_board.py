@@ -23,7 +23,7 @@ from dfm_checks import audit_dfm_and_dfa
 from electrical_checks import audit_cross_board, audit_electrical_design, audit_schematics_and_bom
 from kicad_parse import analyze_pcb, parse_bom, parse_drc, parse_erc
 from layout_checks import LAYOUT_GEOMETRY_KEYS, audit_layout_quality, collect_layout_findings, format_geometry_summary
-from verify_digikey_bom import audit_digikey_bom
+from verify_digikey_bom import _parse_digikey_csv, audit_digikey_bom
 
 _LOCAL_APPDATA = Path(os.environ["LOCALAPPDATA"]) if os.environ.get("LOCALAPPDATA") else None
 
@@ -107,6 +107,24 @@ def git_info(board_dir: Path, do_pull: bool) -> dict:
     if info["updated"]:
         info["diff_stat"] = run_cmd(["git", "-C", str(board_dir), "diff", "--stat", f"{before}..{after}"]).stdout.strip()
     return info
+
+
+def check_stale_csv_exports(board_dir: Path, sch_path: Path, fresh_bom_path: Path) -> list[str]:
+    """Flag stale board-local *.csv exports older than *.kicad_sch or differing from freshly exported BOM."""
+    warnings: list[str] = []
+    sch_mtime = max((p.stat().st_mtime for p in board_dir.glob("*.kicad_sch")), default=sch_path.stat().st_mtime)
+    fresh_bytes = fresh_bom_path.read_bytes() if fresh_bom_path.is_file() else b""
+    for csv_path in sorted(board_dir.glob("*.csv")):
+        if csv_path.resolve() == fresh_bom_path.resolve():
+            continue
+        reasons: list[str] = []
+        if csv_path.stat().st_mtime + 1 < sch_mtime:
+            reasons.append("older than *.kicad_sch")
+        if fresh_bytes and csv_path.read_bytes() != fresh_bytes:
+            reasons.append("differs from freshly exported BOM")
+        if reasons:
+            warnings.append(f"Stale board-local CSV '{csv_path.name}' ({', '.join(reasons)})")
+    return warnings
 
 
 def check_repo_hygiene(board_dir: Path) -> list[str]:
@@ -283,9 +301,26 @@ def print_report(
         print(f"    - Acute angles (<85 deg): {len(aa)} | Non-octilinear (>2.5 deg off 45): {len(no)} | Via-in-pad (<=0.25mm): {len(vp)}")
         print(f"    - Right angles (~90 deg on traces >=0.5mm): {len(ra)} (style/current-crowding, not DRC)")
         for d in layout_q["diff_pairs"]:
-            print(f"    - Diff Pair {d['pos_net']} / {d['neg_net']}: {d['pos_len_mm']} vs {d['neg_len_mm']} mm (skew {d['skew_mm']} mm, vias {d['pos_vias']}/{d['neg_vias']})")
+            flags = []
+            if d.get("signal_class") == "bc12_detect":
+                flags.append("BC1.2-ONLY")
+            if d.get("layer_mismatch"):
+                flags.append("LAYER-MISMATCH")
+            if d.get("via_mismatch"):
+                flags.append("VIA-MISMATCH")
+            if d.get("intruders"):
+                flags.append(f"{len(d['intruders'])} INTRUDER(S)")
+            if d.get("gap_exceeds_2w"):
+                flags.append(f"GAP>2W({d['max_gap_mm']}mm)")
+            if d.get("width_exceeds_2h"):
+                flags.append(f"W>2H({d['max_width_mm']}mm)")
+            suffix = f" [{' '.join(flags)}]" if flags else ""
+            print(f"    - Diff Pair {d['pos_net']} / {d['neg_net']}: {d['pos_len_mm']} vs {d['neg_len_mm']} mm (skew {d['skew_mm']} mm, vias {d['pos_vias']}/{d['neg_vias']}){suffix}")
         print(f"    - Outer Cu Power Polygons: {pp['with_outer_polygon'] or 'NONE'} | Trace-only power nets: {len(pp['trace_only'])} {pp['trace_only'][:8]}")
-        print(f"    - Teardrops: {layout_q.get('teardrop_count', 0)} | Missing HS Return Vias (>3mm): {len(mrv)} | Signal width steps: {len(sws)} | Cu Density: {cb.get('by_layer_pct', {})}")
+        ts = layout_q.get("tee_stubs", [])
+        print(f"    - Teardrops: {layout_q.get('teardrop_count', 0)} | Missing HS Return Vias (>3mm): {len(mrv)} | Tee stubs (>2mm): {len(ts)} | Signal width steps: {len(sws)} | Cu Density: {cb.get('by_layer_pct', {})}")
+        if cb.get("pour_nets_by_layer"):
+            print(f"    - Pour Nets by Layer: {cb['pour_nets_by_layer']}")
         print(f"    - Netclass violations: {len(ncw)} | Unreferenced HS trace runs (>2mm): {len(rpc)} | Oversized SW loops (>80mm2): {len(swl)} | Stale zones: {len(sz)}")
         print(f"    - Redundant fat traces: {len(rft)} | Padless pour artifacts: {len(ppa)} | Stacked/blob traces: {len(obt)}")
         findings = layout_q.get("findings") or collect_layout_findings(layout_q)
@@ -315,19 +350,33 @@ def print_report(
         print(f"    - USB ESD Order: {esd_str} | Tombstoning risks (0402/0603): {len(dfm_q['tombstoning_risk'])} | Test Points: {tp['count']}")
         m3 = dfm_q.get("mounting_keepout", [])
         dp = dfm_q.get("decoupling_proximity", [])
+        dl = dfm_q.get("decoupling_loops", [])
+        lp = dfm_q.get("land_pattern_mismatches", [])
         ep = dfm_q.get("exposed_pad_paste", [])
         m3d = dfm_q.get("models_3d", {})
-        print(f"    - 3D Models: {m3d.get('ok', 0)} OK, {len(m3d.get('missing', []))} missing, {len(m3d.get('broken', []))} broken, {len(m3d.get('scaled', []))} scaled | M3 Keepout hits: {len(m3)} | Far decoupling: {len(dp)} | Solid EP paste: {len(ep)}")
+        print(f"    - 3D Models: {m3d.get('ok', 0)} OK, {len(m3d.get('missing', []))} missing, {len(m3d.get('broken', []))} broken, {len(m3d.get('scaled', []))} scaled | M3 Keepout hits: {len(m3)} | Far decoupling: {len(dp)} | Bad decoup loops: {len(dl)} | Land-pattern mismatches: {len(lp)} | Solid EP paste: {len(ep)}")
         for hit in m3[:10]:
             print(f"      * WARNING: M3 keepout (<3.2mm): {hit['kind']} [{hit['net']}] @ ({hit['x']},{hit['y']}) dist={hit['dist_mm']}mm")
         for d in dp[:10]:
             print(f"      * WARNING: Far decoupling (>6.5mm): {d['ic']} ({d['rail']}) nearest {d['nearest_cap']} = {d['dist_mm']}mm")
+        for d in dl[:10]:
+            vd = f"{d['cap_to_gnd_via_mm']}mm" if d["cap_to_gnd_via_mm"] is not None else "n/a"
+            print(f"      * WARNING: Decoupling loop: {d['ic']}.{d['pin']} ({d['rail']}) -> {d['cap']} = {d['pin_to_cap_mm']}mm, GND via = {vd}")
+        for m in lp[:10]:
+            print(f"      * CRITICAL: Land-pattern mismatch on {m['ref']} ({m['mpn']} vs {m['footprint']}): {', '.join(m['diffs'])} ({m['source']})")
         for rh in dfm_q.get("refdes_silk_hygiene", [])[:10]:
             print(f"      * WARNING: Refdes/silk hygiene [{rh['kind']}]: {rh['message']}")
         for e in ep[:10]:
             print(f"      * WARNING: Unsegmented exposed-pad paste: {e['ref']} ({e['size_mm'][0]}x{e['size_mm'][1]}mm)")
         for ev in dfm_q.get("ep_thermal_vias", [])[:10]:
             print(f"      * WARNING: Sparse thermal vias in GND EP: {ev['ref']} ({ev['size_mm'][0]}x{ev['size_mm'][1]}mm, {ev['via_count']} vias)")
+        for ev in dfm_q.get("esd_vias", [])[:10]:
+            print(f"      * WARNING: Via in ESD clamp path ({ev['conn']}->{ev['esd']} [{ev['net']}]) @ ({ev['x']},{ev['y']})")
+        so = dfm_q.get("silk_orientations", {})
+        if so and not so.get("ok", True):
+            print(f"      * WARNING: Silkscreen uses >2 orientations (mod 180): {so.get('counts', {})}")
+        for sl in dfm_q.get("silk_legend_sizes", [])[:10]:
+            print(f"      * WARNING: Undersized silk [{sl['kind']}] '{sl['label']}' on {sl['layer']}: h={sl['height_mm']}mm t={sl['thickness_mm']}mm (<0.635/0.10mm)")
         if m3d.get("missing") or m3d.get("broken"):
             print(f"      * WARNING: 3D model gaps: missing={m3d.get('missing', [])[:10]} broken={m3d.get('broken', [])[:10]}")
         for sm in m3d.get("scaled", [])[:10]:
@@ -340,6 +389,14 @@ def print_report(
             print(f"      * {f}")
     else:
         print("    - Electrical Design Findings: NONE")
+    if elec.get("rule_findings"):
+        print(f"    - Rule / Netclass / Project Settings Findings ({len(elec['rule_findings'])}):")
+        for f in elec["rule_findings"]:
+            print(f"      * {f}")
+    if elec.get("config_findings"):
+        print(f"    - IC Config & USB-C Checks ({len(elec['config_findings'])}):")
+        for f in elec["config_findings"]:
+            print(f"      * {f}")
     if cross:
         print(f"    - Cross-Board Issues ({len(cross)}):")
         for c in cross:
@@ -409,18 +466,28 @@ def main() -> None:
     if r_bom.returncode != 0 or not bom_path.exists():
         incomplete_layers.append("BOM")
 
-    erc = parse_erc(erc_path)
-    drc = parse_drc(drc_path)
-    bom = parse_bom(bom_path)
+    sfx = args.suffix if args.suffix is not None else ("-charger" if "charg" in board_dir.name.lower() else "")
+    dk_path = args.digikey_bom.resolve() if args.digikey_bom else None
+    if dk_path is None:
+        auto_dk = out_dir / f"digikey-bom{sfx}.csv"
+        if auto_dk.is_file():
+            dk_path = auto_dk
+
+    digikey_bom = audit_digikey_bom(dk_path, bom_path, pcb_path) if dk_path and bom_path.exists() else None
+    dk_rows = _parse_digikey_csv(dk_path) if dk_path and dk_path.is_file() else None
+
+    erc = parse_erc(erc_path) if erc_path.exists() else {"errors": 0, "warnings": 0, "by_type": {}, "error_details": [], "warning_details": []}
+    drc = parse_drc(drc_path) if drc_path.exists() else {"errors": 0, "warnings": 0, "unconnected": 0, "by_type": {}, "error_details": [], "non_silk_warnings": [], "unconnected_by_net": {}, "non_gnd_unconnected": []}
+    bom = parse_bom(bom_path) if bom_path.exists() else {}
     sch_bom = audit_schematics_and_bom(board_dir, bom)
     pcb = analyze_pcb(pcb_path, bom, args.power_min_mm)
     layout_q = audit_layout_quality(pcb_path)
     geom_cache = layout_q.pop("_geom", None)
-    dfm_q = audit_dfm_and_dfa(pcb_path, geom=geom_cache)
+    dfm_q = audit_dfm_and_dfa(pcb_path, geom=geom_cache, digikey_rows=dk_rows)
     elec = audit_electrical_design(pcb_path, bom)
     cross = audit_cross_board(board_dir.name, pcb, elec, args.peer, discover_project) if args.peer else []
-    digikey_bom = audit_digikey_bom(args.digikey_bom.resolve(), bom_path, pcb_path) if args.digikey_bom else None
-    hygiene = check_repo_hygiene(board_dir)
+    stale_csvs = check_stale_csv_exports(board_dir, sch_path, bom_path)
+    hygiene = check_repo_hygiene(board_dir) + stale_csvs
 
     renders: list[Path] = []
     if args.render:
@@ -444,12 +511,18 @@ def main() -> None:
             "models_3d_missing": len(dfm_q.get("models_3d", {}).get("missing", [])),
             "models_3d_broken": len(dfm_q.get("models_3d", {}).get("broken", [])),
             "models_3d_scaled": len(dfm_q.get("models_3d", {}).get("scaled", [])),
+            "decoupling_loops": len(dfm_q.get("decoupling_loops", [])),
+            "land_pattern_mismatches": len(dfm_q.get("land_pattern_mismatches", [])),
         },
+        "digikey_critical": len(digikey_bom["critical"]) if digikey_bom else None,
+        "incomplete_layers": incomplete_layers,
+        "stale_csv": stale_csvs,
         "electrical_findings": len(elec["findings"]),
+        "rule_findings": len(elec.get("rule_findings", [])),
+        "config_findings": len(elec.get("config_findings", [])),
         "cross_board_issues": len(cross),
         "hygiene_warnings": len(hygiene),
     }
-    sfx = args.suffix if args.suffix is not None else ("-charger" if "charg" in board_dir.name.lower() else "")
     (out_dir / f"audit-summary{sfx}.json").write_text(json.dumps(summary_payload, indent=2), encoding="utf-8")
 
     if args.json_summary:
@@ -475,6 +548,9 @@ def main() -> None:
         if incomplete_layers:
             print(f"\n[!] AUDIT INCOMPLETE: failed layers = {incomplete_layers}")
 
+    if incomplete_layers:
+        print(f"\n[!] AUDIT INCOMPLETE: failed layers = {incomplete_layers}", file=sys.stderr)
+        sys.exit(2)
     if args.fail_on_drc and (drc["errors"] > 0 or drc["unconnected"] > 0):
         sys.exit(1)
     if args.fail_on_quality:

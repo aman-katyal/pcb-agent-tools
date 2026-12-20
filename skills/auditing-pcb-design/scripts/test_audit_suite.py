@@ -341,11 +341,85 @@ class TestLayoutQualityChecks(unittest.TestCase):
         self.assertEqual(len(dps), 1)
         self.assertEqual(dps[0]["skew_mm"], 5.0)
         self.assertEqual((dps[0]["pos_vias"], dps[0]["neg_vias"]), (0, 1))
+        self.assertTrue(dps[0]["layer_mismatch"])
+        self.assertTrue(dps[0]["via_mismatch"])
+
+        # Same-layer diff pair with a third-net via between traces
+        segs_par = [
+            {"x1": 0.0, "y1": 0.0, "x2": 10.0, "y2": 0.0, "width": 0.2, "layer": "F.Cu", "net": "USB_DP1"},
+            {"x1": 0.0, "y1": 0.8, "x2": 10.0, "y2": 0.8, "width": 0.2, "layer": "F.Cu", "net": "USB_DN1"},
+        ]
+        intr = [{"x": 5.0, "y": 0.4, "size": 0.6, "drill": 0.3, "net": "GND"}]
+        dps2 = check_diff_pairs(segs_par, intr, dielectric_h_mm=0.08)
+        self.assertFalse(dps2[0]["layer_mismatch"])
+        self.assertEqual(len(dps2[0]["intruders"]), 1)
+        # Edge gap = 0.8 - 0.2 = 0.6 mm > 2 * 0.2 mm; width 0.2 mm > 2 * 0.08 mm
+        self.assertTrue(dps2[0]["gap_exceeds_2w"])
+        self.assertTrue(dps2[0]["width_exceeds_2h"])
+
+        segs_tight = [
+            {"x1": 0.0, "y1": 0.0, "x2": 10.0, "y2": 0.0, "width": 0.2, "layer": "F.Cu", "net": "USB_DP1"},
+            {"x1": 0.0, "y1": 0.45, "x2": 10.0, "y2": 0.45, "width": 0.2, "layer": "F.Cu", "net": "USB_DN1"},
+        ]
+        dps3 = check_diff_pairs(segs_tight, [], dielectric_h_mm=0.15)
+        self.assertFalse(dps3[0]["gap_exceeds_2w"])
+        self.assertFalse(dps3[0]["width_exceeds_2h"])
 
         pads = [{"ref": "C1", "pad": "1", "x": 5.0, "y": 2.0, "net": "USB_DN1"}]
         self.assertEqual(len(check_via_in_pad(pads, vias)), 1)
         pads_off = [{"ref": "C1", "pad": "1", "x": 6.0, "y": 2.0, "net": "USB_DN1"}]
         self.assertEqual(len(check_via_in_pad(pads_off, vias)), 0)
+
+    def test_esd_vias_and_silk_orientations(self) -> None:
+        from dfm_checks import check_esd_vias, check_silk_orientations
+
+        fps = [
+            {"ref": "J6", "value": "USB4105", "fpid": "Connector:USB_C", "x": 0.0, "y": 0.0, "nets": {"1": "DP"}},
+            {"ref": "U11", "value": "USBLC6-2SC6", "fpid": "Package:SOT-23-6", "x": 0.0, "y": 6.0, "nets": {"1": "DP"}},
+        ]
+        all_pads = [
+            {"ref": "J6", "pad": "1", "x": 0.0, "y": 0.0, "net": "DP"},
+            {"ref": "U11", "pad": "1", "x": 0.0, "y": 6.0, "net": "DP"},
+        ]
+        bad_vias = [{"x": 0.2, "y": 3.0, "net": "DP"}]
+        good_vias = [{"x": 0.2, "y": 10.0, "net": "DP"}]
+        self.assertEqual(len(check_esd_vias(all_pads, fps, bad_vias)), 1)
+        self.assertEqual(check_esd_vias(all_pads, fps, good_vias), [])
+
+        ok_pcb = (
+            '(gr_text "A" (at 10 10 0) (layer "F.SilkS"))\n'
+            '(gr_text "B" (at 12 10 90) (layer "F.SilkS"))\n'
+            '(gr_text "C" (at 14 10 180) (layer "F.SilkS"))\n'
+        )
+        bad_pcb = ok_pcb + '(gr_text "D" (at 16 10 45) (layer "F.SilkS"))\n'
+        self.assertTrue(check_silk_orientations(ok_pcb)["ok"])
+        self.assertFalse(check_silk_orientations(bad_pcb)["ok"])
+
+    def test_tee_stubs_and_silk_legend_sizes(self) -> None:
+        from dfm_checks import check_silk_legend_sizes
+        from layout_checks import check_tee_stubs
+
+        segs = [
+            {"x1": 0.0, "y1": 0.0, "x2": 10.0, "y2": 0.0, "width": 0.2, "layer": "F.Cu", "net": "SPI_CLK"},
+            {"x1": 10.0, "y1": 0.0, "x2": 20.0, "y2": 0.0, "width": 0.2, "layer": "F.Cu", "net": "SPI_CLK"},
+            {"x1": 10.0, "y1": 0.0, "x2": 10.0, "y2": 3.5, "width": 0.2, "layer": "F.Cu", "net": "SPI_CLK"},
+        ]
+        pads = [{"ref": "R1", "pad": "1", "x": 10.0, "y": 3.5, "net": "SPI_CLK"}]
+        stubs = check_tee_stubs(segs, pads=pads, high_speed_nets={"SPI_CLK"})
+        self.assertEqual(len(stubs), 1)
+        self.assertEqual(stubs[0]["end"], "R1.1")
+        self.assertEqual(stubs[0]["stub_len_mm"], 3.5)
+        self.assertEqual(check_tee_stubs(segs, pads=pads, high_speed_nets={"OTHER"}), [])
+
+        pcb_txt = (
+            '(gr_text "OK" (at 1 1 0) (layer "F.SilkS") (effects (font (size 0.8 0.8) (thickness 0.15))))\n'
+            '(gr_text "TINY" (at 2 2 0) (layer "F.SilkS") (effects (font (size 0.5 0.5) (thickness 0.12))))\n'
+            '(gr_text "HID" (at 3 3 0) (layer "F.SilkS") (hide yes) (effects (font (size 0.4 0.4) (thickness 0.08))))\n'
+            '(footprint "X" (property "Reference" "R1" (at 4 4 0) (layer "F.SilkS") (effects (font (size 0.7 0.7) (thickness 0.08)))))\n'
+            '(footprint "Y" (property "Reference" "R2" (at 5 5 0) (layer "F.Fab") (effects (font (size 0.4 0.4) (thickness 0.06)))))\n'
+        )
+        small = check_silk_legend_sizes(pcb_txt)
+        self.assertEqual(sorted(s["label"] for s in small), ["R1", "TINY"])
 
     def test_power_polygons_split(self) -> None:
         zones = [{"net": "12 V", "layers": ["F.Cu"]}]
@@ -913,6 +987,238 @@ class TestToolingAndBatchCli(unittest.TestCase):
             with mock.patch.dict(os.environ, {"KICAD10_3DMODEL_DIR": str(m3d_dir)}):
                 res_sc = check_3d_models(pcb, scaled_txt)
             self.assertEqual(res_sc["scaled"], [{"ref": "U1", "model": "${KICAD10_3DMODEL_DIR}/R_0603.step", "scale": [1.0, 1.0, 0.538]}])
+
+    def test_deterministic_electrical_rule_header_nrst_protection_checks(self) -> None:
+        from electrical_checks import (
+            check_custom_dru_and_netclasses,
+            check_nrst_pullup,
+            check_power_entry_protection,
+            check_pro_design_rules,
+            check_unreferenced_headers,
+            load_datasheet_specs,
+        )
+
+        specs = load_datasheet_specs()
+        self.assertIn("BQ25798", specs["parts"])
+        self.assertEqual(specs["parts"]["BQ25798"]["forbidden_bit_aliases"]["EN_HVDCP"], "HVDCP_EN")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pcb = root / "b.kicad_pcb"
+            pro = root / "b.kicad_pro"
+            dru = root / "custom_rules.kicad_dru"
+            pcb.write_text("(kicad_pcb (version 20241229))\n", encoding="utf-8")
+            pro.write_text(
+                json.dumps(
+                    {
+                        "board": {"design_settings": {"rules": {"min_hole_clearance": 0.05, "min_via_annular_width": 0.1}}},
+                        "net_settings": {
+                            "classes": [{"name": "Default", "track_width": 0.2}, {"name": "12V", "track_width": 1.0}],
+                            "netclass_patterns": [{"pattern": "*12V*", "netclass": "12V"}],
+                        },
+                        "schematic": {"bom_settings": {"exclude_dnp": False, "include_excluded_from_bom": True}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            dru.write_text(
+                '(rule "ISO" (constraint clearance (min 2.0mm)) (condition "A.NetClass == \'Power_Thruster\' && B.NetClass == \'Logic_3V3\'"))\n',
+                encoding="utf-8",
+            )
+            fps = [
+                {"ref": "J7", "value": "I2C", "footprint": "PinHeader_1x02", "pad_nets": {"1": "SDA", "2": "SCL"}, "pad_funcs": {}},
+                {"ref": "J1", "value": "I2C_OK", "footprint": "PinHeader_1x03", "pad_nets": {"1": "SDA", "2": "SCL", "3": "GND"}, "pad_funcs": {}},
+                {"ref": "U1", "value": "STM32C542CCT6", "footprint": "LQFP48-7X7", "pad_nets": {"7": "NRST"}, "pad_funcs": {"7": "NRST"}},
+                {"ref": "J11", "value": "12V Bat", "footprint": "rov_connectors:0436500200", "pad_nets": {"1": "+12V", "2": "GND"}, "pad_funcs": {}},
+            ]
+            dru_hits = check_custom_dru_and_netclasses(pcb, fps + [{"ref": "U2", "value": "BQ25798", "footprint": "RQM0029A", "pad_nets": {"1": "SYS_LOAD", "2": "D+"}, "pad_funcs": {}}])
+            self.assertEqual(len(dru_hits), 2)
+            self.assertIn("Power_Thruster", dru_hits[0])
+            self.assertIn("SYS_LOAD", dru_hits[1])
+
+            pro_hits = check_pro_design_rules(pcb)
+            self.assertEqual(len(pro_hits), 4)
+
+            hdr_hits = check_unreferenced_headers(fps)
+            self.assertEqual(len(hdr_hits), 1)
+            self.assertIn("J7", hdr_hits[0])
+
+            nrst_hits = check_nrst_pullup(fps)
+            self.assertEqual(len(nrst_hits), 1)
+            fps_with_r = fps + [{"ref": "R1", "value": "10k", "footprint": "R_0603", "pad_nets": {"1": "NRST", "2": "+3.3V"}, "pad_funcs": {}}]
+            self.assertEqual(check_nrst_pullup(fps_with_r), [])
+
+            prot_hits = check_power_entry_protection(fps)
+            self.assertEqual(len(prot_hits), 1)
+            fps_with_fuse = fps + [{"ref": "F1", "value": "2A", "footprint": "Fuse", "pad_nets": {"1": "+12V", "2": "BAT_IN"}, "pad_funcs": {}}]
+            self.assertEqual(check_power_entry_protection(fps_with_fuse), [])
+
+    def test_decoupling_loops_land_pattern_and_hidden_tp(self) -> None:
+        from dfm_checks import check_decoupling_loops, check_land_pattern_specs, check_refdes_and_silk_hygiene
+        from electrical_checks import load_datasheet_specs
+
+        fps = [{"ref": "U1"}, {"ref": "C1"}, {"ref": "C2"}]
+        pads = [
+            {"ref": "U1", "pad": "1", "net": "+3.3V", "x": 0.0, "y": 0.0},
+            {"ref": "U1", "pad": "2", "net": "+5V", "x": 0.0, "y": 0.0},
+            {"ref": "C1", "pad": "1", "net": "+3.3V", "x": 1.0, "y": 0.0},
+            {"ref": "C1", "pad": "2", "net": "GND", "x": 2.0, "y": 0.0},
+            {"ref": "C2", "pad": "1", "net": "+5V", "x": 8.0, "y": 0.0},
+            {"ref": "C2", "pad": "2", "net": "GND", "x": 9.0, "y": 0.0},
+        ]
+        vias = [{"net": "GND", "x": 2.5, "y": 0.0}]
+        hits = check_decoupling_loops(pads, fps, vias)
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["cap"], "C2")
+        self.assertEqual(hits[0]["pin_to_cap_mm"], 8.0)
+
+        specs = load_datasheet_specs()
+        bad_l1 = (
+            '(kicad_pcb (footprint "Inductor_SMD:L_Coilcraft_XAL4020-XXX" (at 0 0 0)'
+            ' (property "Reference" "L1")'
+            ' (pad "1" smd rect (at -1.185 0) (size 0.98 3.4))'
+            ' (pad "2" smd rect (at 1.185 0) (size 0.98 3.4))))'
+        )
+        dk_rows = [{"Manufacturer Part Number": "SPM4020T-1R0M-LR", "Customer Reference": "L1"}]
+        lp_bad = check_land_pattern_specs(bad_l1, dk_rows, specs)
+        self.assertEqual(len(lp_bad), 1)
+        self.assertEqual(lp_bad[0]["ref"], "L1")
+
+        good_l1 = (
+            '(kicad_pcb (footprint "Inductor_SMD:L_TDK_SPM4020" (at 0 0 0)'
+            ' (property "Reference" "L1")'
+            ' (pad "1" smd rect (at -1.65 0) (size 1.65 2.2))'
+            ' (pad "2" smd rect (at 1.65 0) (size 1.65 2.2))))'
+        )
+        self.assertEqual(check_land_pattern_specs(good_l1, dk_rows, specs), [])
+
+        tp_pcb = (
+            '(kicad_pcb'
+            ' (footprint "TP" (at 5 5 0) (property "Reference" "TP6" (at 0 0 0) (layer "F.SilkS") (hide yes)))'
+            ' (footprint "MH" (at 1 1 0) (property "Reference" "H1" (at 0 0 0) (layer "F.SilkS") (hide yes))))'
+        )
+        rh = check_refdes_and_silk_hygiene(tp_pcb)
+        self.assertEqual([h["kind"] for h in rh], ["hidden_tp_refdes"])
+        self.assertEqual(rh[0]["ref"], "TP6")
+
+    def test_diff_pair_bc12_copper_pour_nets_stale_csv_and_hygiene(self) -> None:
+        import importlib.util
+        from audit_board import check_stale_csv_exports
+
+        segs = [
+            {"net": "D+", "layer": "F.Cu", "width": 0.127, "x1": 0, "y1": 0, "x2": 10, "y2": 0},
+            {"net": "D-", "layer": "F.Cu", "width": 0.127, "x1": 0, "y1": 1, "x2": 12, "y2": 1},
+        ]
+        pairs_bc12 = check_diff_pairs(segs, [], non_hs_nets={"D+", "D-"})
+        self.assertEqual(pairs_bc12[0]["signal_class"], "bc12_detect")
+        pairs_hs = check_diff_pairs(segs, [])
+        self.assertEqual(pairs_hs[0]["signal_class"], "high_speed")
+
+        cb = check_copper_balance(
+            [{"net": "+3.3V", "filled_area_mm2": {"B.Cu": 500.0}}, {"net": "GND", "filled_area_mm2": {"In1.Cu": 900.0}}],
+            [],
+            1000.0,
+        )
+        self.assertEqual(cb["pour_nets_by_layer"], {"B.Cu": ["+3.3V"], "In1.Cu": ["GND"]})
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sch = root / "b.kicad_sch"
+            sch.write_text("(kicad_sch)", encoding="utf-8")
+            fresh_bom = root / "bom.csv"
+            fresh_bom.write_text("Refs,Value\nR1,10k\n", encoding="utf-8")
+            stale_csv = root / "b.csv"
+            stale_csv.write_text("Refs,Value\nR1,17.4k\n", encoding="utf-8")
+            hits = check_stale_csv_exports(root, sch, fresh_bom)
+            self.assertEqual(len(hits), 1)
+            self.assertIn("b.csv", hits[0])
+
+            hyg_path = SCRIPTS_DIR.parents[2] / "hooks" / "audit_hygiene.py"
+            spec = importlib.util.spec_from_file_location("test_audit_hygiene", hyg_path)
+            hyg = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(hyg)
+            docs = root / "docs"
+            docs.mkdir()
+            bad_doc = docs / "sample-audit.md"
+            bad_doc.write_text("Set EN_HVDCP = 0 and set island_removal_mode = 1.\n", encoding="utf-8")
+            viols = hyg.check_audit_file(root, "docs/sample-audit.md")
+            rules = {v["rule"] for v in viols}
+            self.assertEqual(rules, {"FORBIDDEN_ALIAS", "INVERTED_ISLAND_MODE"})
+            good_doc = docs / "clean-audit.md"
+            good_doc.write_text("Keep HVDCP_EN = 0 and island_removal_mode = 0.\n", encoding="utf-8")
+            self.assertEqual(hyg.check_audit_file(root, "docs/clean-audit.md"), [])
+
+            (docs / "audit-summary.json").write_text(
+                json.dumps({"erc": {"errors": 0, "warnings": 2}, "drc": {"errors": 0, "warnings": 8, "unconnected": 1}}),
+                encoding="utf-8",
+            )
+            drift_doc = docs / "x19-float-board-audit.md"
+            drift_doc.write_text(
+                "* **Schematic ERC**: **0 Errors**, **5 Warnings**\n"
+                "* **Layout DRC**: **0 Errors**, **8 Warnings**, **0 Unconnected Items**\n",
+                encoding="utf-8",
+            )
+            drifts = hyg.check_audit_summary_drift(root, "docs/x19-float-board-audit.md")
+            self.assertEqual(len(drifts), 2)
+            self.assertTrue(all(d["rule"] == "AUDIT_SUMMARY_DRIFT" for d in drifts))
+
+            synced_doc = docs / "synced-audit.md"
+            synced_doc.write_text(
+                "* **Schematic ERC**: **0 Errors**, **2 Warnings**\n"
+                "* **Layout DRC**: **0 Errors**, **8 Warnings**, **1 Unconnected Items**\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(hyg.check_audit_summary_drift(root, "docs/synced-audit.md"), [])
+
+    def test_bq25798_config_usbc_cc_and_float_specs(self) -> None:
+        from electrical_checks import (
+            check_bq25798_configuration,
+            check_usbc_cc_protection,
+            load_datasheet_specs,
+        )
+
+        specs = load_datasheet_specs()
+        for part in ("BQ25798", "INA237", "TPS2116", "ESD122", "TPD1E05U06", "RFM95W"):
+            self.assertIn(part, specs["parts"])
+
+        fps = [
+            {
+                "ref": "U1",
+                "value": "BQ25798",
+                "footprint": "Package_DFN_QFN:Texas_RQM0029A_VQFN-29_4x4mm_P0.4mm",
+                "pad_nets": {"16": "TS", "17": "REGN", "20": "PROG"},
+                "pad_funcs": {},
+            },
+            {"ref": "R4", "value": "10.5k", "footprint": "R_0603", "pad_nets": {"1": "GND", "2": "PROG"}, "pad_funcs": {}},
+            {"ref": "R5", "value": "5.24k", "footprint": "R_0603", "pad_nets": {"1": "REGN", "2": "TS"}, "pad_funcs": {}},
+            {"ref": "R6", "value": "30.31k", "footprint": "R_0603", "pad_nets": {"1": "TS", "2": "GND"}, "pad_funcs": {}},
+            {
+                "ref": "J10",
+                "value": "USB_C_Receptacle_USB2.0_14P",
+                "footprint": "Connector_USB:USB_C_Receptacle_GCT_USB4105-xx-A_16P_TopMnt_Horizontal",
+                "pad_nets": {"A5": "CC1", "B5": "CC2"},
+                "pad_funcs": {"A5": "CC1", "B5": "CC2"},
+            },
+            {"ref": "R8", "value": "5.1k", "footprint": "R_0603", "pad_nets": {"1": "CC1", "2": "GND"}, "pad_funcs": {}},
+            {"ref": "R9", "value": "5.1k", "footprint": "R_0603", "pad_nets": {"1": "CC2", "2": "GND"}, "pad_funcs": {}},
+        ]
+        bq_hits = check_bq25798_configuration(fps, specs)
+        joined = "\n".join(bq_hits)
+        self.assertIn("3S, 1.5 MHz", joined)
+        self.assertIn("ILIM_HIZ", joined)
+        self.assertIn("VT3_RISE", joined)
+        self.assertIn("WATCHDOG=40s", joined)
+
+        cc_hits = check_usbc_cc_protection(fps)
+        self.assertEqual(len(cc_hits), 2)
+        self.assertTrue(any("Rd-only" in h for h in cc_hits))
+        self.assertTrue(any("ESD/TVS" in h for h in cc_hits))
+
+        fps_ok = fps + [
+            {"ref": "U9", "value": "TPD1E05U06", "footprint": "SOT", "pad_nets": {"1": "CC1", "2": "GND"}, "pad_funcs": {}},
+            {"ref": "U10", "value": "MCU", "footprint": "QFN", "pad_nets": {"1": "CC1"}, "pad_funcs": {}},
+        ]
+        self.assertEqual(check_usbc_cc_protection(fps_ok), [])
 
 
 if __name__ == "__main__":
