@@ -184,6 +184,7 @@ print(json.dumps({{
     "zones": zones,
     "edge_holes": edge_holes,
     "fps": fps,
+    "footprints": fps,
 }}))
 """
     return _run_kicad_json(script)

@@ -1445,11 +1445,12 @@ def cmd_inspect_fp(args: argparse.Namespace) -> None:
     pcb = Path(args.pcb).resolve()
     if not pcb.is_file():
         sys.exit(f"ERROR: PCB file not found: {pcb}")
+    combined_refs = list(dict.fromkeys([*(args.refs or []), *(getattr(args, "pos_refs", None) or [])]))
     script = f"""
 import pcbnew
 
 b = pcbnew.LoadBoard({str(pcb)!r})
-refs = set({list(args.refs)!r})
+refs = set({combined_refs!r})
 box = {args.box!r}
 layer_filter = {args.layer!r}
 show_bbox = {bool(args.bbox)!r}
@@ -2298,6 +2299,7 @@ def main() -> None:
 
     ifp = sub.add_parser("inspect-fp", help="Headlessly dump footprint positions, rotations, and pad nets")
     ifp.add_argument("pcb", type=Path)
+    ifp.add_argument("pos_refs", nargs="*", default=[], metavar="REF", help="Optional positional footprint ref(s)")
     ifp.add_argument("--refs", nargs="*", default=[])
     ifp.add_argument("--box", nargs=4, type=float, default=None, metavar=("X0", "Y0", "X1", "Y1"))
     ifp.add_argument("--layer", choices=["F.Cu", "B.Cu"], default=None)

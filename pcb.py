@@ -47,6 +47,7 @@ EDIT_DIR = AGENTS_DIR / "skills" / "editing-kicad-pcb" / "scripts"
 AUDIT_BOARD = AUDIT_DIR / "audit_board.py"
 AUDIT_SUITE = AUDIT_DIR / "test_audit_suite.py"
 CLI_SUITE = AGENTS_DIR / "tests" / "test_pcb_cli.py"
+API_SUITE = AGENTS_DIR / "tests" / "test_pcb_api.py"
 EXPORT_JLCPCB = AUDIT_DIR / "export_jlcpcb.py"
 REFILL_ZONES = AUDIT_DIR / "refill_zones.py"
 SYNC_NETLIST = EDIT_DIR / "sync_netlist.py"
@@ -1069,7 +1070,7 @@ def cmd_test(args: argparse.Namespace) -> int:
         suites = [Path(item) for item in args.rest if item.endswith(".py")]
         rest = [item for item in rest if not item.endswith(".py")]
     else:
-        suites = [AUDIT_SUITE, CLI_SUITE]
+        suites = [AUDIT_SUITE, CLI_SUITE, API_SUITE]
     rc = 0
     for suite in suites:
         command = [sys.executable, str(suite), *rest]
@@ -1111,6 +1112,92 @@ def cmd_datasheet(args: argparse.Namespace) -> int:
     return subprocess.run([sys.executable, str(DATASHEET_TOOL), *args.rest], cwd=REPO_ROOT).returncode
 
 
+def cmd_run(args: argparse.Namespace) -> int:
+    tools_dir = Path(__file__).resolve().parent
+    if str(tools_dir) not in sys.path:
+        sys.path.insert(0, str(tools_dir))
+    from pcb_api.runtime import detect_live_gui_pcb as _detect_live
+    from pcb_api.runtime import find_kicad_python, has_kipy, resolve_board_key
+
+    raw = list(args.run_args)
+    if "--" in raw:
+        split_at = raw.index("--")
+        runner_argv, script_args = raw[:split_at], raw[split_at + 1 :]
+    else:
+        runner_argv, script_args = raw, []
+
+    rp = argparse.ArgumentParser(prog="pcb.py run")
+    rp.add_argument("script", help="Path to Python script (defines run(session) or uses injected session)")
+    rp.add_argument("target", nargs="?", default=None, help="Board key (float|charger) or .kicad_pcb path")
+    rp.add_argument("--backend", choices=["auto", "read", "kipy", "pcbnew"], default="auto")
+    rp.add_argument("--apply", action="store_true", help="Allow mutations and commit changes")
+    rp.add_argument("--no-backup", action="store_true", help="Skip automatic pre-edit backup when --apply is set")
+    rp.add_argument("--refill", action="store_true", help="Refill copper zones (island_mode=unchanged) before commit")
+    rp.add_argument("--drc", action="store_true", help="Run KiCad DRC summary after execution")
+    rp.add_argument("--verify", action="store_true", help="Run DRC + geometry audit summary after execution")
+    rp.add_argument("--json", dest="emit_json", action="store_true", help="Emit machine-readable JSON result")
+    rargs = rp.parse_args(runner_argv)
+
+    script = Path(rargs.script)
+    if not script.is_absolute():
+        script = (REPO_ROOT / script).resolve() if (REPO_ROOT / script).is_file() else script.resolve()
+    if not script.is_file():
+        print(f"ERROR: script not found: {rargs.script}", file=sys.stderr)
+        return 1
+
+    _, pcb_path = resolve_board_key(rargs.target)
+    if not pcb_path.is_file():
+        print(f"ERROR: PCB file not found: {pcb_path}", file=sys.stderr)
+        return 1
+
+    backend = rargs.backend
+    if rargs.apply:
+        preflight = build_check_run()
+        if preflight.failed:
+            preflight.render()
+            print("\n[abort] guardrail check failed; refusing to run mutating script")
+            return 1
+        if not rargs.no_backup:
+            snapshot = backup_pcb(pcb_path)
+            if snapshot:
+                print(f"[backup] {snapshot.relative_to(REPO_ROOT).as_posix()}")
+
+    chosen_backend = backend
+    if chosen_backend == "auto":
+        if not rargs.apply:
+            chosen_backend = "read"
+        elif has_kipy() and (_detect_live() or Path("")).name == pcb_path.name:
+            chosen_backend = "kipy"
+        else:
+            chosen_backend = "pcbnew"
+
+    if chosen_backend == "pcbnew":
+        py_exe = str(find_kicad_python(required=True))
+    else:
+        py_exe = sys.executable
+
+    runner_py = tools_dir / "pcb_api" / "runner.py"
+    cmd = [py_exe, str(runner_py), str(script), str(pcb_path), "--backend", chosen_backend]
+    if rargs.apply:
+        cmd.append("--apply")
+    if rargs.refill:
+        cmd.append("--refill")
+    if rargs.drc:
+        cmd.append("--drc")
+    if rargs.verify:
+        cmd.append("--verify")
+    if rargs.emit_json:
+        cmd.append("--json")
+    if script_args:
+        cmd.append("--")
+        cmd.extend(script_args)
+
+    env = dict(os.environ)
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{tools_dir}{os.pathsep}{existing_pp}" if existing_pp else str(tools_dir)
+    return subprocess.run(cmd, cwd=REPO_ROOT, env=env).returncode
+
+
 def cmd_bom(args: argparse.Namespace) -> int:
     return subprocess.run([sys.executable, str(DIGIKEY_BOM), *args.rest], cwd=REPO_ROOT).returncode
 
@@ -1149,6 +1236,10 @@ def build_parser() -> argparse.ArgumentParser:
     ds = sub.add_parser("datasheet", help="Fetch, inspect, extract (fitz/pypdf/pdftotext), or search datasheets")
     ds.add_argument("rest", nargs=argparse.REMAINDER)
     ds.set_defaults(func=cmd_datasheet)
+
+    run_p = sub.add_parser("run", help="Run a custom Python script against a safe transactional BoardSession")
+    run_p.add_argument("run_args", nargs=argparse.REMAINDER, help="<script.py> [float|charger|pcb] [flags] [-- script args]")
+    run_p.set_defaults(func=cmd_run)
 
     bom = sub.add_parser("bom", help="Verify DigiKey CSV against KiCad BOM or combine multi-board BOM CSVs")
     bom.add_argument("rest", nargs=argparse.REMAINDER)
