@@ -22,10 +22,11 @@ Use the repo entrypoint so the sequence, baseline, and `--suffix`/`--peer` wirin
 python .agents/pcb.py audit --render              # both boards, full mode, peer checks
 python .agents/pcb.py audit charger --mode diff   # fast incremental check
 python .agents/pcb.py check                        # guardrails (hygiene, toolchain, churn)
-python .agents/pcb.py test                         # regression wall
+python .agents/pcb.py test                         # regression wall (audit, CLI, pcb_api)
+python .agents/pcb.py run <script.py> float        # read-only pcb_api query / semantic_diff (~1s)
 ```
 
-The long-form `audit_board.py` commands below stay valid for direct use; `pcb.py audit` adds the baseline print, guardrail preflight, and per-board suffix/peer mapping.
+The long-form `audit_board.py` commands below stay valid for direct use; `pcb.py audit` adds the baseline print, guardrail preflight, and per-board suffix/peer mapping. For custom read-only queries, DRC/ERC report filtering, or electrical netlist diffs (`semantic_diff`), use `pcb_api.reports` via `python .agents/pcb.py run` (see `pcb-agent-tools/pcb_api/README.md`).
 
 ## References (MUST READ)
 

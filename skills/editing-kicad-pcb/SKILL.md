@@ -19,6 +19,10 @@ python .agents/pcb.py check                                  # preflight guardra
 python .agents/pcb.py edit status --apply                    # live board state / duplicate refdes
 python .agents/pcb.py edit free-grid --w 4 --h 4 --x0 136 --x1 184 --y0 86 --y1 122 --include-fcu-tracks
 python .agents/pcb.py edit route float --nets "GND" --refill --reload --apply --backup
+python .agents/pcb.py edit check-via-in-pad                 # check vias inside SMD pads
+python .agents/pcb.py edit inspect-fp float L1 U5            # positional refs or --refs
+python .agents/pcb.py run <script.py> float                  # custom read-only pcb_api script (~1s)
+python .agents/pcb.py run <script.py> float --backend auto --apply --refill --verify
 python .agents/pcb.py edit drc float --fail-on-error            # fast headless DRC, no full audit
 python .agents/pcb.py edit reload                             # pull headless writes into the GUI
 python .agents/pcb.py update-router [--apply] [--tag vX.Y.Z]   # update KiCadRoutingTools w/ rollback
@@ -34,7 +38,8 @@ Mutating verbs (`route`, `widen-nets`, `clean-dangling`, `add-zone`, `add-bcu-gn
 | **Schematics (`.kicad_sch`)** | `kicad-sch-api` (or surgical S-expr edits) | `kicad-sch-api` requires standard `[A-Z]+[0-9]+` refdes (no underscores). Never use `kiutils` (reformats 8,000+ lines). |
 | **Live PCB Placement / Cleanup** | `kipy` (`kicad-python`) via IPC API | Requires KiCad 10 GUI open with *Preferences → Plugins → Enable IPC API*. Use `begin_commit()` / `push_commit()` for `Ctrl+Z` Undo. |
 | **Incremental Routing** | `KiCadRoutingTools` (`py_router/route.py`) | Run with KiCad's bundled Python 3.11 (`C:\Program Files\KiCad\10.0\bin\python.exe`). Always pass `--fab-tier standard --escalation off --no-fix-drc-settings`. |
-| **Headless Zone & Stitching Ops** | `pcb-agent-tools/skills/editing-kicad-pcb/scripts/pcbnew_ops.py` & `refill_zones.py` | `pcb-agent-tools/skills/` is the git source of truth (synced to `.agents/skills/` — do not read both trees for the same script). Uses KiCad 10 `pcbnew` (`add-zone`, `add-bcu-gnd-pour`, `add-gnd-stitch-vias`, `ZONE_FILLER`). Also wrapped in `kicad_ipc_helpers.py` with `--check-drc --reload`. |
+| **Custom Scripts / Queries (`pcb_api`)** | `python .agents/pcb.py run <script.py> [float\|charger\|pcb]` | Default `--backend auto` uses fast read-only `ReadOnlyKToolsBackend` (`kicad-tools` on Python 3.14); `--apply` dispatches to `KipyBackend` (live GUI undo commit) or `PcbnewBackend` (atomic save) with backup + `--refill` + `--verify`. See `pcb-agent-tools/pcb_api/README.md` and `examples/`. Never call `kicad-tools` `PCB.save()` or import raw `pcbnew` in `scratch/*.py`. |
+| **Headless Zone & Stitching Ops** | `pcb-agent-tools/skills/editing-kicad-pcb/scripts/pcbnew_ops.py` & `refill_zones.py` | `pcb-agent-tools/skills/` is the git source of truth (synced to `.agents/skills/` — do not read both trees for the same script). Uses KiCad 10 `pcbnew` (`add-zone`, `add-bcu-gnd-pour`, `add-gnd-stitch-vias`, `ZONE_FILLER`). Also wrapped in `kicad_ipc_helpers.py` with `--check-drc --reload`. When calling `PCB_VIA.GetWidth()` in KiCad 10, always pass a layer arg (e.g. `item.TopLayer()`, `L-019`). |
 | **Verification** | `pcb-agent-tools/skills/auditing-pcb-design/scripts/audit_board.py` | Run `--mode full --peer <peer-dir> --out-dir docs --render` after edits (includes `layout_checks.py` and `dfm_checks.py`). |
 
 ## Hard-Won Guardrails
@@ -64,7 +69,7 @@ Mutating verbs (`route`, `widen-nets`, `clean-dangling`, `add-zone`, `add-bcu-gn
    - **Verify flags & symbols before calling**: Check `--help` or `rg -n "^def "` before calling unfamiliar `pcb.py` flags or `layout_checks` functions instead of guessing.
    - **No render loops during routing/edits**: Batch placement, routing, and zone edits; verify with text-only `python .agents/pcb.py edit drc` and `layout-check` until zero errors, and render/inspect PNGs only at the end or major milestones.
    - **Isolate render inspection in a `flash` subagent**: Delegate top/bottom PNG reading to a `flash` subagent returning a short bullet list of visual issues so image tokens stay out of the main context.
-   - **No ad-hoc inline script loops**: Use `pcb.py edit` subcommands (`inspect-fp`, `inspect-nets`, `swap-footprint`, `remove-component`, `add-silk`, `add-footprint`, `free-grid`, `drc`) instead of `@' ... '@` one-liners, and promote any newly repeated pattern into `.agents/pcb.py`.
+   - **No ad-hoc inline script loops**: Use `pcb.py edit` subcommands (`inspect-fp float L1 U5`, `inspect-nets`, `swap-footprint`, `remove-component`, `add-silk`, `add-footprint`, `free-grid`, `drc`) or `python .agents/pcb.py run <script.py> [target]` against `pcb_api` (`BoardSession`) instead of `@' ... '@` one-liners or raw `pcbnew` scripts in `scratch/*.py`. `dump_board_json` exposes `"footprints"` alongside `"fps"`. Promote any newly repeated pattern into `.agents/pcb.py` or `pcb_api/`.
    - **Offload & truncate**: Offload multi-file reads and log audits to `flash`/`flash_lite` subagents, and keep `run_command` output truncated (`Select-Object -First 25`).
 8. **Reload Live GUI & Final Visual Check**: After `route` or `refill_zones.py` writes to disk, `--reload` (or `KiCad().get_board().revert()`) reloads the open KiCad window cleanly; at major milestones or completion, run `python .agents/pcb.py audit --render`, `visual_diff.py` (offline SVG overlay vs `HEAD`), and inspect the rendered PNGs via a `flash` subagent.
 
