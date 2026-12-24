@@ -175,6 +175,7 @@ class KipyBackendTests(unittest.TestCase):
         fake_board = SimpleNamespace(
             begin_commit=lambda: (calls.append("begin"), "tok")[1],
             push_commit=lambda c, msg: calls.append(f"push:{c}:{msg}"),
+            save=lambda: calls.append("save"),
             drop_commit=lambda c: calls.append(f"drop:{c}"),
             get_footprints=lambda: [fp],
             update_items=lambda items: calls.append(f"update:{len(items)}"),
@@ -194,7 +195,7 @@ class KipyBackendTests(unittest.TestCase):
             session.move_fp("R1", 12.5, 34.0, rot=90.0)
             self.assertTrue(session.dirty)
             session.commit("move R1")
-            self.assertEqual(calls, ["begin", "update:1", "push:tok:move R1"])
+            self.assertEqual(calls, ["begin", "update:1", "push:tok:move R1", "save"])
             session.move_fp("R1", 1.0, 2.0)
             session.rollback()
             self.assertEqual(calls[-1], "drop:tok")
@@ -329,6 +330,22 @@ class RunnerTests(unittest.TestCase):
             self.assertIn("--refill", cmd)
             self.assertIn("--verify", cmd)
             self.assertEqual(cmd[-3:], ["--", "--foo", "bar"])
+
+    def test_read_backend_origin_and_bbox_match_board_coords(self) -> None:
+        if not runtime.has_kicad_tools():
+            self.skipTest("kicad-tools not installed")
+        _, real_pcb = runtime.resolve_board_key("float")
+        from pcb_api.board import ReadOnlyKToolsBackend
+
+        be = ReadOnlyKToolsBackend(real_pcb)
+        x0, y0, x1, y1 = be.board_bbox()
+        self.assertGreater(x0, 100.0)
+        self.assertGreater(y0, 50.0)
+        self.assertAlmostEqual(x1 - x0, 76.2, delta=0.5)
+        self.assertAlmostEqual(y1 - y0, 76.2, delta=0.5)
+        u2 = be.footprints({"U2"})[0]
+        self.assertGreater(u2.x, 120.0)
+        self.assertGreater(u2.y, 80.0)
 
 
 if __name__ == "__main__":

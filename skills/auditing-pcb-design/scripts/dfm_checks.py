@@ -65,6 +65,14 @@ def check_tombstoning_risk(pcb_path: Path, segments: list[dict] | None = None) -
             k = (round(x * 10), round(y * 10))
             ep_max_w[k] = max(ep_max_w[k], s["width"])
 
+    # Detect nets with solid-connect copper zones (no thermal relief) on F.Cu/B.Cu
+    solid_zone_nets: set[str] = set()
+    for zblk in extract_sexpr_blocks(text, "zone"):
+        if re.search(r"\(connect_pads\s+yes\b", zblk):
+            nm = re.search(r'\(net_name\s+"([^"]+)"\)', zblk)
+            if nm:
+                solid_zone_nets.add(nm.group(1))
+
     risks: list[dict] = []
     for fp_blk in extract_sexpr_blocks(text, "footprint"):
         ref_m = re.search(r'\(property\s+"Reference"\s+"([^"]*)"', fp_blk)
@@ -78,6 +86,7 @@ def check_tombstoning_risk(pcb_path: Path, segments: list[dict] | None = None) -
         fx, fy, frot = float(at_m.group(1)), float(at_m.group(2)), float(at_m.group(3) or 0.0)
         rad = math.radians(-frot)
         pad_ws: list[float] = []
+        pad_solid: list[bool] = []
         for pad_blk in extract_sexpr_blocks(fp_blk, "pad"):
             p_at = re.search(r"\(at\s+([-\d.]+)\s+([-\d.]+)", pad_blk)
             if not p_at:
@@ -90,17 +99,36 @@ def check_tombstoning_risk(pcb_path: Path, segments: list[dict] | None = None) -
                 default=0.0,
             )
             pad_ws.append(w)
-        if len(pad_ws) == 2 and min(pad_ws) > 0 and max(pad_ws) >= 0.6 and max(pad_ws) / min(pad_ws) >= 3.0:
-            risks.append({"ref": ref, "pad_widths_mm": [round(w, 2) for w in pad_ws]})
+            pnet_m = re.search(r'\(net\s+(?:\d+\s+)?"([^"]*)"\)', pad_blk)
+            pad_solid.append(bool(pnet_m and pnet_m.group(1) in solid_zone_nets))
+        if len(pad_ws) == 2:
+            if min(pad_ws) > 0 and max(pad_ws) >= 0.6 and max(pad_ws) / min(pad_ws) >= 3.0:
+                risks.append({"ref": ref, "pad_widths_mm": [round(w, 2) for w in pad_ws]})
+            elif min(pad_ws) == 0.0 and 0.0 < max(pad_ws) <= 0.25 and any(pad_solid) and not all(pad_solid):
+                risks.append({"ref": ref, "pad_widths_mm": [round(w, 2) for w in pad_ws], "solid_pour_asymmetry": True})
     return risks
 
 
 def check_esd_placement(footprints: list[dict]) -> dict:
     """Verify USB ESD protection IC sits closer to USB connector than the MCU."""
-    usb_conn = next((f for f in footprints if any("DP" in n or "DN" in n for n in f.get("nets", {}).values()) and f["ref"].startswith("J")), None)
-    esd = next((f for f in footprints if any(k in f.get("value", "").upper() or k in f.get("fpid", "").upper() for k in ("ESD122", "USBLC6", "TPD1E"))), None)
+    usb_tokens = ("DP", "DN", "D+", "D-", "CC1", "CC2")
+    usb_conn = next(
+        (f for f in footprints if f["ref"].startswith("J") and any(any(t in n.upper() for t in usb_tokens) for n in f.get("nets", {}).values())),
+        None,
+    )
+    if not usb_conn:
+        return {"checked": False, "ok": True}
+    usb_sig_nets = {n for n in usb_conn.get("nets", {}).values() if any(t in n.upper() for t in usb_tokens)}
+    esd_all = [
+        f for f in footprints
+        if any(k in f.get("value", "").upper() or k in f.get("fpid", "").upper() for k in ("ESD122", "USBLC6", "TPD1E", "PESD", "PRTR"))
+    ]
+    esd_cands = [f for f in esd_all if set(f.get("nets", {}).values()) & usb_sig_nets]
+    if not esd_cands:
+        esd_cands = [f for f in esd_all if not f.get("nets")]
+    esd = min(esd_cands, key=lambda f: math.hypot(usb_conn["x"] - f["x"], usb_conn["y"] - f["y"]), default=None)
     mcu = next((f for f in footprints if "STM32" in f.get("value", "").upper() or "LQFP" in f.get("fpid", "").upper()), None)
-    if not (usb_conn and esd and mcu):
+    if not (esd and mcu):
         return {"checked": False, "ok": True}
     d_esd = math.hypot(usb_conn["x"] - esd["x"], usb_conn["y"] - esd["y"])
     d_mcu = math.hypot(usb_conn["x"] - mcu["x"], usb_conn["y"] - mcu["y"])
@@ -600,6 +628,8 @@ def check_3d_models(pcb_path: Path, text: str) -> dict:
     for blk in extract_sexpr_blocks(text, "footprint"):
         rm = re.search(r'\(property\s+"Reference"\s+"([^"]+)"', blk)
         ref = rm.group(1) if rm else "?"
+        if ref.startswith(("FID", "TP")):
+            continue
         model_blocks = extract_sexpr_blocks(blk, "model")
         if not model_blocks:
             missing.append(ref)

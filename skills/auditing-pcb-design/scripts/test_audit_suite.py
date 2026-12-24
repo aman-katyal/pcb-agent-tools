@@ -289,6 +289,14 @@ class TestLayoutQualityChecks(unittest.TestCase):
         self.assertEqual(check_right_angles(segs, vias=vias, pads=pads), [])
         self.assertEqual(check_acute_angles(segs, vias=vias, pads=pads), [])
 
+        # Degree-3 T-junction (collinear trunk + perpendicular tap) is exempt from right_angles
+        t_segs = [
+            {"x1": 0.0, "y1": 0.0, "x2": 10.0, "y2": 0.0, "width": 0.4, "layer": "F.Cu", "net": "3.3 V"},
+            {"x1": 10.0, "y1": 0.0, "x2": 20.0, "y2": 0.0, "width": 0.4, "layer": "F.Cu", "net": "3.3 V"},
+            {"x1": 10.0, "y1": 0.0, "x2": 10.0, "y2": 5.0, "width": 0.4, "layer": "F.Cu", "net": "3.3 V"},
+        ]
+        self.assertEqual(check_right_angles(t_segs), [])
+
     def test_excessive_vias_detours_and_fragmented_traces(self) -> None:
         from layout_checks import check_excessive_vias, check_fragmented_traces, check_route_detours
 
@@ -771,10 +779,13 @@ class TestDfmAndDfaChecks(unittest.TestCase):
             self.assertEqual(m3d["missing"], ["R1", "U1"])
         fps_bad = [
             {"ref": "J6", "x": 10.0, "y": 10.0, "value": "USB", "fpid": "USB", "nets": {"1": "DP1"}},
-            {"ref": "U11", "x": 40.0, "y": 10.0, "value": "ESD122", "fpid": "DMX3", "nets": {}},
+            {"ref": "U13", "x": 12.0, "y": 10.0, "value": "USBLC6", "fpid": "SOT-23-6", "nets": {"1": "SCL"}},
+            {"ref": "U11", "x": 40.0, "y": 10.0, "value": "ESD122", "fpid": "DMX3", "nets": {"1": "DP1"}},
             {"ref": "U2", "x": 20.0, "y": 10.0, "value": "STM32C542", "fpid": "LQFP48", "nets": {}},
         ]
-        self.assertFalse(check_esd_placement(fps_bad)["ok"])
+        esd_res = check_esd_placement(fps_bad)
+        self.assertFalse(esd_res["ok"])
+        self.assertEqual(esd_res["esd_ref"], "U11")
         self.assertEqual(check_test_points(fps_bad)["count"], 0)
 
         from dfm_checks import check_crystal_proximity, check_mlcc_edge_clearance

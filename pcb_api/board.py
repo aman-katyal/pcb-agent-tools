@@ -212,6 +212,9 @@ class ReadOnlyKToolsBackend:
                 "Install it or run with --backend pcbnew."
             ) from exc
         self._pcb = PCB.load(self.path)
+        origin = getattr(self._pcb, "board_origin", None) or (0.0, 0.0)
+        self._ox = float(origin[0])
+        self._oy = float(origin[1])
 
     def _deny(self, op: str) -> None:
         raise ReadOnlyError(f"Cannot call {op}() on read-only backend; re-run with --apply (and --backend kipy|pcbnew).")
@@ -221,8 +224,17 @@ class ReadOnlyKToolsBackend:
         for g in getattr(self._pcb, "graphic_items", []) or []:
             if getattr(g, "layer", "") != "Edge.Cuts":
                 continue
-            for attr in ("start", "end", "center"):
-                val = getattr(g, attr, None)
+            gtype = str(getattr(g, "graphic_type", getattr(g, "type", "")) or "").lower()
+            center = getattr(g, "center", None)
+            end = getattr(g, "end", None)
+            start = getattr(g, "start", None)
+            if "circle" in gtype or (center is not None and end is not None and (start is None or (float(start[0]) == 0.0 and float(start[1]) == 0.0))):
+                cx, cy = float(center[0]), float(center[1])
+                r = math.hypot(float(end[0]) - cx, float(end[1]) - cy)
+                pts.append((cx - r, cy - r))
+                pts.append((cx + r, cy + r))
+                continue
+            for val in (start, end, center):
                 if val is not None and len(val) >= 2:
                     pts.append((float(val[0]), float(val[1])))
         if pts:
@@ -232,10 +244,9 @@ class ReadOnlyKToolsBackend:
                 round(max(p[0] for p in pts), 4),
                 round(max(p[1] for p in pts), 4),
             )
-        origin = getattr(self._pcb, "board_origin", None) or (0.0, 0.0)
         size = getattr(self._pcb, "board_size", None)
         if size is not None:
-            return (float(origin[0]), float(origin[1]), float(origin[0] + size[0]), float(origin[1] + size[1]))
+            return (self._ox, self._oy, self._ox + float(size[0]), self._oy + float(size[1]))
         fps = self.footprints()
         if not fps:
             return (0.0, 0.0, 0.0, 0.0)
@@ -252,7 +263,7 @@ class ReadOnlyKToolsBackend:
             ref = str(fp.reference)
             if refs is not None and ref not in refs:
                 continue
-            fx, fy = float(fp.position[0]), float(fp.position[1])
+            fx, fy = float(fp.position[0]) + self._ox, float(fp.position[1]) + self._oy
             rot = float(fp.rotation or 0.0)
             layer = str(fp.layer)
             flip = layer == "B.Cu"
@@ -309,8 +320,8 @@ class ReadOnlyKToolsBackend:
                 continue
             if layer is not None and s_layer != layer:
                 continue
-            x1, y1 = float(s.start[0]), float(s.start[1])
-            x2, y2 = float(s.end[0]), float(s.end[1])
+            x1, y1 = float(s.start[0]) + self._ox, float(s.start[1]) + self._oy
+            x2, y2 = float(s.end[0]) + self._ox, float(s.end[1]) + self._oy
             if not _seg_hits_box(x1, y1, x2, y2, box):
                 continue
             out.append(
@@ -334,7 +345,7 @@ class ReadOnlyKToolsBackend:
             v_net = str(v.net_name or "")
             if net is not None and v_net != net:
                 continue
-            vx, vy = float(v.position[0]), float(v.position[1])
+            vx, vy = float(v.position[0]) + self._ox, float(v.position[1]) + self._oy
             if not _in_box(vx, vy, box):
                 continue
             out.append(
@@ -366,10 +377,10 @@ class ReadOnlyKToolsBackend:
             bbox: Box | None = None
             if poly:
                 bbox = (
-                    round(min(float(p[0]) for p in poly), 4),
-                    round(min(float(p[1]) for p in poly), 4),
-                    round(max(float(p[0]) for p in poly), 4),
-                    round(max(float(p[1]) for p in poly), 4),
+                    round(min(float(p[0]) + self._ox for p in poly), 4),
+                    round(min(float(p[1]) + self._oy for p in poly), 4),
+                    round(max(float(p[0]) + self._ox for p in poly), 4),
+                    round(max(float(p[1]) + self._oy for p in poly), 4),
                 )
             out.append(
                 ZoneInfo(
@@ -577,6 +588,20 @@ class PcbnewBackend:
                 sz = p.GetSize()
                 ls = p.GetLayerSet()
                 lnames = tuple(self.board.GetLayerName(lid) for lid in ls.Seq()) if hasattr(ls, "Seq") else ()
+                attr_map = {
+                    pn.PAD_ATTRIB_PTH: "thru_hole",
+                    pn.PAD_ATTRIB_SMD: "smd",
+                    pn.PAD_ATTRIB_NPTH: "np_thru_hole",
+                    pn.PAD_ATTRIB_CONN: "connect",
+                }
+                shape_map = {
+                    pn.PAD_SHAPE_CIRCLE: "circle",
+                    pn.PAD_SHAPE_RECT: "rect",
+                    pn.PAD_SHAPE_OVAL: "oval",
+                    pn.PAD_SHAPE_ROUNDRECT: "roundrect",
+                    pn.PAD_SHAPE_TRAPEZOID: "trapezoid",
+                    pn.PAD_SHAPE_CUSTOM: "custom",
+                }
                 pads.append(
                     PadInfo(
                         number=str(p.GetNumber()),
@@ -587,8 +612,8 @@ class PcbnewBackend:
                         w=round(pn.ToMM(sz.x), 4),
                         h=round(pn.ToMM(sz.y), 4),
                         layers=lnames,
-                        pad_type=str(p.GetAttribute()),
-                        shape=str(p.GetShape()),
+                        pad_type=attr_map.get(p.GetAttribute(), str(p.GetAttribute())),
+                        shape=shape_map.get(p.GetShape(), str(p.GetShape())),
                     )
                 )
             pads.sort(key=_pad_sort_key)
@@ -747,8 +772,8 @@ class PcbnewBackend:
         tr.SetEnd(pn.VECTOR2I(pn.FromMM(x2), pn.FromMM(y2)))
         tr.SetWidth(pn.FromMM(width))
         tr.SetLayer(lid)
-        tr.SetNetCode(code)
         self.board.Add(tr)
+        tr.SetNetCode(code)
         actual = self.safe_net_name(tr)
         if actual != net:
             self.board.Remove(tr)
@@ -768,8 +793,8 @@ class PcbnewBackend:
         via.SetWidth(pn.FromMM(size))
         via.SetDrill(pn.FromMM(drill))
         via.SetLayerPair(top_id, bot_id)
-        via.SetNetCode(code)
         self.board.Add(via)
+        via.SetNetCode(code)
         actual = self.safe_net_name(via)
         if actual != net:
             self.board.Remove(via)
@@ -1137,6 +1162,7 @@ class KipyBackend:
         self._check_writable("commit")
         if self._commit is not None:
             self._board.push_commit(self._commit, message)
+            self._board.save()
             self._commit = None
 
     def rollback(self) -> None:

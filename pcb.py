@@ -234,6 +234,7 @@ PCB_ARG_VERBS = {
     "refill",
     "drc",
     "verify",
+    "route-struggle",
     "sync-netlist",
     "swap-footprint",
     "remove-component",
@@ -810,6 +811,16 @@ def cmd_edit(args: argparse.Namespace) -> int:
 
     if verb == "verify":
         return _run_fast_verify(Path(extras[0]))
+    if verb == "route-struggle":
+        sys.path.insert(0, str(AUDIT_BOARD.parent))
+        from layout_checks import compute_route_struggle, format_route_struggle
+
+        rep = compute_route_struggle(Path(extras[0]))
+        if "--json" in extras:
+            print(json.dumps(rep, indent=2))
+        else:
+            print(format_route_struggle(rep))
+        return 0
 
     if verb in IPC_VERBS:
         base = [sys.executable, str(IPC_HELPERS), verb]
@@ -1241,7 +1252,7 @@ def build_parser() -> argparse.ArgumentParser:
     audit.set_defaults(func=cmd_audit, peer=True)
 
     edit = sub.add_parser("edit", help="Guarded wrapper around the live KiCad IPC helpers")
-    edit.add_argument("verb", choices=[*IPC_VERBS, *PLACEMENT_VERBS, *SCH_VERBS, "refill", "verify", "sync-netlist"])
+    edit.add_argument("verb", choices=[*IPC_VERBS, *PLACEMENT_VERBS, *SCH_VERBS, "refill", "verify", "route-struggle", "sync-netlist"])
     edit.add_argument("rest", nargs=argparse.REMAINDER, help="Arguments forwarded to the helper (--apply/--backup stripped)")
     edit.set_defaults(func=cmd_edit)
 

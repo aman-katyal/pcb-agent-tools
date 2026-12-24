@@ -299,7 +299,7 @@ def print_report(
         obt = layout_q.get("overlapping_blob_traces", [])
         mrv = layout_q.get("missing_return_vias", [])
         print(f"    - Acute angles (<85 deg): {len(aa)} | Non-octilinear (>2.5 deg off 45): {len(no)} | Via-in-pad (<=0.25mm): {len(vp)}")
-        print(f"    - Right angles (~90 deg on traces >=0.5mm): {len(ra)} (style/current-crowding, not DRC)")
+        print(f"    - Right angles (non-T ~90 deg bare-copper): {len(ra)} (style/current-crowding, not DRC)")
         for d in layout_q["diff_pairs"]:
             flags = []
             if d.get("signal_class") == "bc12_detect":
@@ -455,7 +455,11 @@ def main() -> None:
     erc_path, drc_path, bom_path = default_report_names(board_dir, out_dir, args.suffix)
 
     r_erc = run_cmd([kicad_cli, "sch", "erc", "--output", str(erc_path), "--format", "json", str(sch_path)])
-    r_drc = run_cmd([kicad_cli, "pcb", "drc", "--output", str(drc_path), "--format", "json", str(pcb_path)])
+    drc_cmd = [kicad_cli, "pcb", "drc", "--output", str(drc_path), "--format", "json"]
+    if sch_path and sch_path.is_file():
+        drc_cmd.append("--schematic-parity")
+    drc_cmd.append(str(pcb_path))
+    r_drc = run_cmd(drc_cmd)
     r_bom = run_cmd([kicad_cli, "sch", "export", "bom", "--output", str(bom_path), str(sch_path)])
 
     incomplete_layers: list[str] = []

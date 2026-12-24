@@ -18,7 +18,7 @@ except ImportError:
     _HAS_SHAPELY = False
 
 _POWER_POLY_PATTERNS = ("12 V", "12V", "VBAT", "SYS_LOAD", "5 V", "5V", "-SW)", "J5-Pin_1", "OUT1", "OUT2")
-_HIGH_SPEED_TOKENS = ("USB", "DP", "DN", "SCK", "MISO", "MOSI", "SCL", "SDA", "SWCLK", "SWDIO", "CLK")
+_HIGH_SPEED_TOKENS = ("DP", "DN", "D+", "D-", "SCK", "MISO", "MOSI", "SWCLK", "SWDIO", "CLK")
 
 
 def extract_sexpr_blocks(text: str, tag: str) -> list[str]:
@@ -231,6 +231,7 @@ def _find_joint_angle_hits(
     min_width_mm: float = 0.0,
     exclude_pad_via_mm: float = 0.35,
     dedupe: bool = False,
+    exempt_t_junctions: bool = False,
 ) -> list[dict]:
     """Shared joint-angle detector used by both acute-angle and right-angle checks."""
     adj = _joints(segments)
@@ -239,6 +240,20 @@ def _find_joint_angle_hits(
     for (net, layer, kx, ky), vecs in adj.items():
         if len(vecs) < 2:
             continue
+        if exempt_t_junctions and len(vecs) >= 3:
+            is_t = False
+            for a in range(len(vecs)):
+                for b in range(a + 1, len(vecs)):
+                    la, lb = math.hypot(vecs[a][0], vecs[a][1]), math.hypot(vecs[b][0], vecs[b][1])
+                    if la > 0 and lb > 0:
+                        c = (vecs[a][0] * vecs[b][0] + vecs[a][1] * vecs[b][1]) / (la * lb)
+                        if math.degrees(math.acos(max(-1.0, min(1.0, c)))) >= 175.0:
+                            is_t = True
+                            break
+                if is_t:
+                    break
+            if is_t:
+                continue
         for i in range(len(vecs)):
             for j in range(i + 1, len(vecs)):
                 ux, uy, uw = vecs[i]
@@ -292,7 +307,15 @@ def check_right_angles(
     not a DRC error. Pad/via joints are skipped because fanout corners there are unavoidable.
     """
     return _find_joint_angle_hits(
-        segments, vias, pads, 90.0 - tol_deg, 90.0 + tol_deg + 1e-9, min_width_mm, exclude_pad_via_mm, dedupe=True
+        segments,
+        vias,
+        pads,
+        90.0 - tol_deg,
+        90.0 + tol_deg + 1e-9,
+        min_width_mm,
+        exclude_pad_via_mm,
+        dedupe=True,
+        exempt_t_junctions=True,
     )
 
 
@@ -1639,3 +1662,117 @@ def audit_layout_quality(pcb_path: Path) -> dict:
     }
     res["findings"] = collect_layout_findings(res)
     return res
+
+
+def compute_route_struggle(pcb_path: Path, top_n: int = 12) -> dict:
+    """Summarize routing struggle: layer split, MST vs routed excess, via count, and 10x10mm congestion hotspots."""
+    geom = parse_pcb_geometry(pcb_path)
+    net_pads: dict[str, list[tuple[str, float, float]]] = defaultdict(list)
+    for p in geom["all_pads"]:
+        net = p.get("net") or ""
+        if not net or net == "GND" or net.startswith("unconnected-"):
+            continue
+        net_pads[net].append((p["ref"], p["x"], p["y"]))
+
+    net_segs: dict[str, list[tuple[float, str, float, float, float, float]]] = defaultdict(list)
+    layer_len: dict[str, float] = defaultdict(float)
+    for s in geom["segments"]:
+        net = s.get("net") or ""
+        L = math.hypot(s["x2"] - s["x1"], s["y2"] - s["y1"])
+        net_segs[net].append((L, s["layer"], s["x1"], s["y1"], s["x2"], s["y2"]))
+        if net != "GND":
+            layer_len[s["layer"]] += L
+
+    net_vias: dict[str, list[tuple[float, float]]] = defaultdict(list)
+    for v in geom["vias"]:
+        net_vias[v.get("net") or ""].append((v["x"], v["y"]))
+
+    def _mst(pts: list[tuple[float, float]]) -> float:
+        n = len(pts)
+        if n <= 1:
+            return 0.0
+        used = [False] * n
+        used[0] = True
+        total = 0.0
+        for _ in range(n - 1):
+            best, bj = 1e9, -1
+            for i in range(n):
+                if not used[i]:
+                    continue
+                for j in range(n):
+                    if used[j]:
+                        continue
+                    d = math.hypot(pts[i][0] - pts[j][0], pts[i][1] - pts[j][1])
+                    if d < best:
+                        best, bj = d, j
+            used[bj] = True
+            total += best
+        return total
+
+    rows: list[dict] = []
+    for net, pads in net_pads.items():
+        mst = _mst([(x, y) for _, x, y in pads])
+        segs = net_segs.get(net, [])
+        vias = net_vias.get(net, [])
+        rlen = sum(s[0] for s in segs)
+        bcu = sum(s[0] for s in segs if s[1] == "B.Cu")
+        rows.append({
+            "net": net,
+            "pads": len(pads),
+            "vias": len(vias),
+            "segs": len(segs),
+            "mst_mm": round(mst, 1),
+            "routed_mm": round(rlen, 1),
+            "excess_mm": round(rlen - mst, 1),
+            "ratio": round(rlen / mst, 2) if mst > 0.5 else 1.0,
+            "bcu_mm": round(bcu, 1),
+            "refs": sorted({r for r, _, _ in pads}),
+        })
+
+    grid_vias: dict[tuple[int, int], int] = defaultdict(int)
+    grid_segs: dict[tuple[int, int], int] = defaultdict(int)
+    for net, vias in net_vias.items():
+        if net == "GND":
+            continue
+        for x, y in vias:
+            grid_vias[(int(x // 10) * 10, int(y // 10) * 10)] += 1
+    for net, segs in net_segs.items():
+        if net == "GND":
+            continue
+        for _, _, x1, y1, x2, y2 in segs:
+            mx, my = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+            grid_segs[(int(mx // 10) * 10, int(my // 10) * 10)] += 1
+
+    cells = sorted(
+        set(grid_vias) | set(grid_segs),
+        key=lambda c: grid_segs[c] + 3 * grid_vias[c],
+        reverse=True,
+    )[:top_n]
+
+    return {
+        "pcb": pcb_path.name,
+        "layer_totals_mm": {k: round(v, 1) for k, v in sorted(layer_len.items())},
+        "total_non_gnd_mm": round(sum(layer_len.values()), 1),
+        "top_excess": sorted(rows, key=lambda r: r["excess_mm"], reverse=True)[:top_n],
+        "top_detour": sorted([r for r in rows if r["mst_mm"] >= 5.0 and r["routed_mm"] > 0], key=lambda r: r["ratio"], reverse=True)[:top_n],
+        "top_vias": [r for r in sorted(rows, key=lambda r: (r["vias"], r["routed_mm"]), reverse=True) if r["vias"] > 0][:top_n],
+        "hotspots": [{"x": [c[0], c[0] + 10], "y": [c[1], c[1] + 10], "segs": grid_segs[c], "vias": grid_vias[c]} for c in cells],
+    }
+
+
+def format_route_struggle(report: dict) -> str:
+    tot = report["total_non_gnd_mm"] or 1.0
+    lines = [f"Route struggle: {report['pcb']} (non-GND total={report['total_non_gnd_mm']:.1f} mm)"]
+    for lay, val in report["layer_totals_mm"].items():
+        lines.append(f"  {lay:8s}: {val:7.1f} mm ({100.0 * val / tot:5.1f}%)")
+    lines.append("\nTop excess length (routed - MST):")
+    for r in report["top_excess"]:
+        lines.append(
+            f"  {r['net']:28s} pads={r['pads']:2d} vias={r['vias']:2d} mst={r['mst_mm']:5.1f} "
+            f"rlen={r['routed_mm']:5.1f} excess={r['excess_mm']:+5.1f} ({r['ratio']:.2f}x) B={r['bcu_mm']:4.1f} "
+            f"refs={','.join(r['refs'][:6])}"
+        )
+    lines.append("\nTop congestion hotspots (10x10mm, non-GND):")
+    for h in report["hotspots"][:8]:
+        lines.append(f"  x=[{h['x'][0]:3d},{h['x'][1]:3d}] y=[{h['y'][0]:3d},{h['y'][1]:3d}]: segs={h['segs']:3d} vias={h['vias']:2d}")
+    return "\n".join(lines)
