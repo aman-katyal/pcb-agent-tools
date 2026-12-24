@@ -138,6 +138,7 @@ IPC_VERBS = (
     "check-ref-plane",
     "check-power-drop",
     "add-zone",
+    "add-power-pour",
     "add-bcu-gnd-pour",
     "add-gnd-stitch-vias",
     "add-ep-vias",
@@ -192,6 +193,7 @@ MUTATING_VERBS = {
     "grid-route",
     "clean-dangling",
     "add-zone",
+    "add-power-pour",
     "add-bcu-gnd-pour",
     "add-gnd-stitch-vias",
     "add-ep-vias",
@@ -224,6 +226,7 @@ PCB_ARG_VERBS = {
     "check-ref-plane",
     "check-power-drop",
     "add-zone",
+    "add-power-pour",
     "add-bcu-gnd-pour",
     "add-gnd-stitch-vias",
     "add-ep-vias",
@@ -264,7 +267,7 @@ PCB_ARG_VERBS = {
     "fix-model-scales",
 }
 BOARD_DIR_VERBS = {"live-drc"}
-NO_ARG_VERBS = {"status", "free-grid", "check-via-in-pad", "widen-nets", "clean-dangling", "layout-check", "reload"}
+NO_ARG_VERBS = {"status", "free-grid", "check-via-in-pad", "widen-nets", "clean-dangling", "reload"}
 
 
 # --------------------------------------------------------------------------
@@ -662,6 +665,10 @@ def resolve_target(verb: str, extras: list[str]) -> list[str]:
         if extras and extras[0] in BOARDS:
             raise SystemExit(f"ERROR: '{verb}' operates on the live KiCad GUI (omit board key '{extras[0]}').")
         return extras
+    if verb == "layout-check":
+        if extras and extras[0] in BOARDS:
+            extras[0] = str(board_pcb(BOARDS[extras[0]]))
+        return extras
     if verb in PCB_ARG_VERBS:
         suffixes = (".kicad_pcb", ".kicad_mod") if verb in MODEL_FILE_VERBS else (".kicad_pcb",)
         if extras and extras[0] in BOARDS:
@@ -739,6 +746,11 @@ def _run_fast_verify(pcb_path: Path) -> int:
     print(f"[verify] {pcb_path.name} ({dt:.1f}s)")
     print(f"  DRC     : {errs}E/{warns}W | Unconnected={unconn}")
     print(f"  Geometry: {layout_checks.format_geometry_summary(lq)}")
+    trace_only = (lq.get("power_polygons") or {}).get("trace_only") or []
+    if trace_only:
+        print(f"  Polygons: trace-only power nets ({len(trace_only)}): {', '.join(trace_only[:8])}")
+    for w in (lq.get("copper_balance") or {}).get("warnings") or []:
+        print(f"  CuBal   : {w}")
     return 0
 
 
@@ -761,6 +773,11 @@ def _run_post_edit_check(pcb_path: Path) -> None:
         print(f"  * WARN padless pour artifact: {item['net']} on {item['layers']} @ ({item['x']},{item['y']}) segs={item['segments']} vias={item['vias']}")
     for item in lq.get("overlapping_blob_traces", [])[:5]:
         print(f"  * WARN {item['kind']}: {item['net']} on {item['layer']} @ ({item['x']},{item['y']})")
+    trace_only = (lq.get("power_polygons") or {}).get("trace_only") or []
+    if trace_only:
+        print(f"  * INFO trace_only_power ({len(trace_only)}): {', '.join(trace_only[:8])}")
+    for w in (lq.get("copper_balance") or {}).get("warnings") or []:
+        print(f"  * WARN copper_balance: {w}")
 
 
 def detect_live_gui_pcb() -> Path | None:

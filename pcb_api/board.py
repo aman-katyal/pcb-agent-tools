@@ -430,6 +430,8 @@ class PcbnewBackend:
     def __init__(self, pcb_path: Path, *, read_only: bool = False, board: Any | None = None) -> None:
         self.path = pcb_path.resolve()
         self.read_only = read_only
+        self._net_code_cache: dict[str, int] = {}
+        self._net_name_cache: dict[int, str] = {}
         if board is not None:
             self._pcbnew = None
             self.board = board
@@ -443,6 +445,30 @@ class PcbnewBackend:
                 ) from exc
             self._pcbnew = pcbnew
             self.board = pcbnew.LoadBoard(str(self.path))
+        self._prime_net_cache()
+
+    def _prime_net_cache(self) -> None:
+        try:
+            for item in self.board.GetTracks():
+                if hasattr(item, "GetNetCode") and hasattr(item, "GetNetname"):
+                    code = int(item.GetNetCode())
+                    name = str(item.GetNetname())
+                    if code > 0 and name:
+                        self._net_code_cache[name] = code
+                        self._net_name_cache[code] = name
+        except (AttributeError, TypeError):
+            pass
+        try:
+            for fp in self.board.GetFootprints():
+                for pad in fp.Pads():
+                    if hasattr(pad, "GetNetCode") and hasattr(pad, "GetNetname"):
+                        code = int(pad.GetNetCode())
+                        name = str(pad.GetNetname())
+                        if code > 0 and name:
+                            self._net_code_cache[name] = code
+                            self._net_name_cache[code] = name
+        except (AttributeError, TypeError):
+            pass
 
     def _pn(self):
         if self._pcbnew is None:
@@ -465,25 +491,58 @@ class PcbnewBackend:
             code = int(obj.GetNetCode())
             if code == 0:
                 return ""
-            for tr in self.board.GetTracks():
-                if hasattr(tr, "GetNetCode") and int(tr.GetNetCode()) == code and hasattr(tr, "GetNetname"):
-                    return str(tr.GetNetname())
+            if code in self._net_name_cache:
+                return self._net_name_cache[code]
+            try:
+                for tr in self.board.GetTracks():
+                    if hasattr(tr, "GetNetCode") and int(tr.GetNetCode()) == code and hasattr(tr, "GetNetname"):
+                        return str(tr.GetNetname())
+            except (AttributeError, TypeError):
+                pass
         raise RuntimeError(f"Unable to resolve net name from raw object {type(obj).__name__!r} (KiCad 10 SWIG L-017)")
 
     def resolve_net_code(self, net_name: str, *, required: bool = True) -> int:
-        """Resolve a net code safely even when FindNet() returns a raw SwigPyObject (L-017)."""
+        """Resolve a net code safely even when FindNet() or GetNetInfo() returns a raw SwigPyObject (L-017)."""
+        if net_name in self._net_code_cache:
+            return self._net_code_cache[net_name]
+        if hasattr(self.board, "GetNetcodeFromNetname"):
+            try:
+                code = int(self.board.GetNetcodeFromNetname(net_name))
+                if code > 0:
+                    self._net_code_cache[net_name] = code
+                    self._net_name_cache[code] = net_name
+                    return code
+            except (AttributeError, TypeError):
+                pass
         net_obj = self.board.FindNet(net_name)
         if net_obj is not None and hasattr(net_obj, "GetNetCode"):
-            code = int(net_obj.GetNetCode())
-            if code > 0:
-                return code
-        for item in self.board.GetTracks():
-            if hasattr(item, "GetNetname") and item.GetNetname() == net_name:
-                return int(item.GetNetCode())
-        for fp in self.board.GetFootprints():
-            for pad in fp.Pads():
-                if hasattr(pad, "GetNetname") and pad.GetNetname() == net_name:
-                    return int(pad.GetNetCode())
+            try:
+                code = int(net_obj.GetNetCode())
+                if code > 0:
+                    self._net_code_cache[net_name] = code
+                    self._net_name_cache[code] = net_name
+                    return code
+            except (AttributeError, TypeError):
+                pass
+        try:
+            for item in self.board.GetTracks():
+                if hasattr(item, "GetNetname") and item.GetNetname() == net_name:
+                    code = int(item.GetNetCode())
+                    self._net_code_cache[net_name] = code
+                    self._net_name_cache[code] = net_name
+                    return code
+        except (AttributeError, TypeError):
+            pass
+        try:
+            for fp in self.board.GetFootprints():
+                for pad in fp.Pads():
+                    if hasattr(pad, "GetNetname") and pad.GetNetname() == net_name:
+                        code = int(pad.GetNetCode())
+                        self._net_code_cache[net_name] = code
+                        self._net_name_cache[code] = net_name
+                        return code
+        except (AttributeError, TypeError):
+            pass
         if required:
             raise KeyError(f"Net not found (or raw SwigPyObject with no copper/pad fallback): {net_name!r}")
         return 0

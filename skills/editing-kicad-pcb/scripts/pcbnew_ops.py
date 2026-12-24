@@ -25,7 +25,40 @@ def resolve_net_code(board: pcbnew.BOARD, net_name: str) -> int:
     sys.exit(f"ERROR: net not found (or raw SwigPyObject with no copper/pad fallback): {net_name!r}")
 
 
-def _add_rect_zone(board: pcbnew.BOARD, net_name: str, layer_name: str, x0: float, y0: float, x1: float, y1: float, priority: int) -> None:
+def _parse_pad_connect(mode: str | None):
+    if mode == "solid":
+        return pcbnew.ZONE_CONNECTION_FULL
+    if mode == "thermal":
+        return pcbnew.ZONE_CONNECTION_THERMAL
+    return None
+
+
+def _chamfer_rect_pts(x0: float, y0: float, x1: float, y1: float, chamfer_mm: float) -> list[tuple[float, float]]:
+    ch = min(max(chamfer_mm, 0.0), max((x1 - x0) / 2.0 - 0.05, 0.0), max((y1 - y0) / 2.0 - 0.05, 0.0))
+    if ch <= 1e-6:
+        return [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+    return [
+        (x0 + ch, y0), (x1 - ch, y0), (x1, y0 + ch), (x1, y1 - ch),
+        (x1 - ch, y1), (x0 + ch, y1), (x0, y1 - ch), (x0, y0 + ch),
+    ]
+
+
+def _add_rect_zone(
+    board: pcbnew.BOARD,
+    net_name: str,
+    layer_name: str,
+    x0: float,
+    y0: float,
+    x1: float,
+    y1: float,
+    priority: int,
+    clearance_mm: float = 0.2,
+    min_thickness_mm: float = 0.2,
+    island_mode: int = pcbnew.ISLAND_REMOVAL_MODE_ALWAYS,
+    chamfer_mm: float = 0.0,
+    pad_connect: str | None = None,
+    pts: list[tuple[float, float]] | None = None,
+) -> None:
     net_code = resolve_net_code(board, net_name)
     layer_id = board.GetLayerID(layer_name)
     if layer_id == pcbnew.UNDEFINED_LAYER:
@@ -34,23 +67,179 @@ def _add_rect_zone(board: pcbnew.BOARD, net_name: str, layer_name: str, x0: floa
     z.SetLayer(layer_id)
     z.SetNetCode(net_code)
     z.SetAssignedPriority(priority)
-    z.SetIslandRemovalMode(pcbnew.ISLAND_REMOVAL_MODE_ALWAYS)
-    z.SetLocalClearance(pcbnew.FromMM(0.2))
-    z.SetMinThickness(pcbnew.FromMM(0.2))
+    z.SetIslandRemovalMode(island_mode)
+    z.SetLocalClearance(pcbnew.FromMM(clearance_mm))
+    z.SetMinThickness(pcbnew.FromMM(min_thickness_mm))
+    conn = _parse_pad_connect(pad_connect)
+    if conn is not None:
+        z.SetPadConnection(conn)
     poly = z.Outline()
     poly.NewOutline()
-    for px, py in ((x0, y0), (x1, y0), (x1, y1), (x0, y1)):
+    verts = pts if pts is not None else _chamfer_rect_pts(x0, y0, x1, y1, chamfer_mm)
+    for px, py in verts:
         poly.Append(pcbnew.FromMM(px), pcbnew.FromMM(py))
     board.Add(z)
     assert z.GetNetname() == net_name, f"Zone net mismatch: expected {net_name!r}, got {z.GetNetname()!r}"
 
 
+def _parse_pts_arg(raw_pts: list[str] | None) -> list[tuple[float, float]] | None:
+    if not raw_pts:
+        return None
+    pts: list[tuple[float, float]] = []
+    for tok in raw_pts:
+        parts = tok.split(",")
+        if len(parts) != 2:
+            sys.exit(f"ERROR: invalid --pts vertex {tok!r} (expected x,y)")
+        pts.append((float(parts[0]), float(parts[1])))
+    if len(pts) < 3:
+        sys.exit("ERROR: --pts requires at least 3 vertices")
+    return pts
+
+
 def cmd_add_zone(args: argparse.Namespace) -> None:
     board = pcbnew.LoadBoard(str(args.pcb))
-    _add_rect_zone(board, args.net, args.layer, args.x0, args.y0, args.x1, args.y1, args.priority)
+    pts = _parse_pts_arg(args.pts)
+    if pts is None and None in (args.x0, args.y0, args.x1, args.y1):
+        sys.exit("ERROR: add-zone requires either --x0/--y0/--x1/--y1 or --pts")
+    x0, y0, x1, y1 = (args.x0 or 0.0), (args.y0 or 0.0), (args.x1 or 0.0), (args.y1 or 0.0)
+    _add_rect_zone(
+        board,
+        args.net,
+        args.layer,
+        x0,
+        y0,
+        x1,
+        y1,
+        args.priority,
+        clearance_mm=args.clearance,
+        min_thickness_mm=args.min_thickness,
+        island_mode=args.island_mode,
+        chamfer_mm=args.chamfer,
+        pad_connect=args.pad_connect,
+        pts=pts,
+    )
     pcbnew.ZONE_FILLER(board).Fill(board.Zones())
     board.Save(str(args.out or args.pcb))
-    print(f"Added {args.layer} zone for {args.net!r} [{args.x0},{args.y0}]-[{args.x1},{args.y1}] and refilled.")
+    desc = f"{len(pts)}-pt poly" if pts else f"[{x0},{y0}]-[{x1},{y1}]"
+    print(f"Added {args.layer} zone for {args.net!r} {desc} and refilled.")
+
+
+def _box_gap(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+    dx = max(a[0] - b[2], b[0] - a[2], 0.0)
+    dy = max(a[1] - b[3], b[1] - a[3], 0.0)
+    return math.hypot(dx, dy)
+
+
+def _rect_overlap_frac(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+    ix0, iy0 = max(a[0], b[0]), max(a[1], b[1])
+    ix1, iy1 = min(a[2], b[2]), min(a[3], b[3])
+    if ix1 <= ix0 or iy1 <= iy0:
+        return 0.0
+    area_a = max((a[2] - a[0]) * (a[3] - a[1]), 1e-9)
+    return ((ix1 - ix0) * (iy1 - iy0)) / area_a
+
+
+def cmd_add_power_pour(args: argparse.Namespace) -> None:
+    """Auto-generate chamfered outer-layer power/SW polygons around clustered same-net pads."""
+    board = pcbnew.LoadBoard(str(args.pcb))
+    layer_id = board.GetLayerID(args.layer)
+    if layer_id == pcbnew.UNDEFINED_LAYER:
+        sys.exit(f"ERROR: invalid layer: {args.layer}")
+    eb = board.GetBoardEdgesBoundingBox()
+    bx0, by0 = pcbnew.ToMM(eb.GetLeft()) + 0.3, pcbnew.ToMM(eb.GetTop()) + 0.3
+    bx1, by1 = pcbnew.ToMM(eb.GetRight()) - 0.3, pcbnew.ToMM(eb.GetBottom()) - 0.3
+
+    existing: list[tuple[str, tuple[float, float, float, float]]] = []
+    for z in board.Zones():
+        if z.GetIsRuleArea() or not z.IsOnLayer(layer_id):
+            continue
+        bb = z.GetBoundingBox()
+        existing.append((z.GetNetname(), (
+            pcbnew.ToMM(bb.GetLeft()), pcbnew.ToMM(bb.GetTop()),
+            pcbnew.ToMM(bb.GetRight()), pcbnew.ToMM(bb.GetBottom()),
+        )))
+
+    pads_by_net: dict[str, list[tuple[float, float, float, float, str]]] = {}
+    for fp in board.GetFootprints():
+        ref = fp.GetReference()
+        for pd in fp.Pads():
+            nn = pd.GetNetname()
+            if not nn or nn.upper() == "GND" or nn not in args.nets:
+                continue
+            if not pd.IsOnLayer(layer_id):
+                continue
+            bb = pd.GetBoundingBox()
+            pads_by_net.setdefault(nn, []).append((
+                pcbnew.ToMM(bb.GetLeft()), pcbnew.ToMM(bb.GetTop()),
+                pcbnew.ToMM(bb.GetRight()), pcbnew.ToMM(bb.GetBottom()),
+                f"{ref}.{pd.GetNumber()}",
+            ))
+
+    added = 0
+    skipped = 0
+    for net in args.nets:
+        plist = pads_by_net.get(net, [])
+        if not plist:
+            print(f"  [skip] {net}: no pads on {args.layer}")
+            skipped += 1
+            continue
+        parent = list(range(len(plist)))
+
+        def _find(i: int) -> int:
+            while parent[i] != i:
+                parent[i] = parent[parent[i]]
+                i = parent[i]
+            return i
+
+        for i in range(len(plist)):
+            for j in range(i + 1, len(plist)):
+                if _box_gap(plist[i][:4], plist[j][:4]) <= args.cluster_gap_mm:
+                    ri, rj = _find(i), _find(j)
+                    if ri != rj:
+                        parent[ri] = rj
+
+        clusters: dict[int, list[tuple[float, float, float, float, str]]] = {}
+        for i, p in enumerate(plist):
+            clusters.setdefault(_find(i), []).append(p)
+
+        for members in clusters.values():
+            if len(members) < 2 and not args.include_single:
+                skipped += 1
+                continue
+            x0 = max(bx0, min(m[0] for m in members) - args.pad_margin_mm)
+            y0 = max(by0, min(m[1] for m in members) - args.pad_margin_mm)
+            x1 = min(bx1, max(m[2] for m in members) + args.pad_margin_mm)
+            y1 = min(by1, max(m[3] for m in members) + args.pad_margin_mm)
+            rect = (x0, y0, x1, y1)
+            if not args.force and any(en == net and _rect_overlap_frac(rect, er) >= 0.5 for en, er in existing):
+                print(f"  [skip] {net}: existing {args.layer} zone overlaps [{x0:.2f},{y0:.2f}]-[{x1:.2f},{y1:.2f}]")
+                skipped += 1
+                continue
+            _add_rect_zone(
+                board,
+                net,
+                args.layer,
+                x0,
+                y0,
+                x1,
+                y1,
+                args.priority,
+                clearance_mm=args.clearance,
+                min_thickness_mm=args.min_thickness,
+                island_mode=pcbnew.ISLAND_REMOVAL_MODE_ALWAYS,
+                chamfer_mm=args.chamfer,
+                pad_connect=args.pad_connect,
+            )
+            existing.append((net, rect))
+            area = (x1 - x0) * (y1 - y0)
+            names = ",".join(m[4] for m in members[:6])
+            print(f"  [add] {net} {args.layer} [{x0:.2f},{y0:.2f}]-[{x1:.2f},{y1:.2f}] ({area:.1f}mm2) pads={names}")
+            added += 1
+
+    if added > 0 and args.refill:
+        pcbnew.ZONE_FILLER(board).Fill(board.Zones())
+    board.Save(str(args.out or args.pcb))
+    print(f"Auto power pour complete: added={added}, skipped={skipped}, refilled={added > 0 and args.refill}")
 
 
 def cmd_add_bcu_gnd_pour(args: argparse.Namespace) -> None:
@@ -76,20 +265,36 @@ def cmd_add_gnd_stitch_vias(args: argparse.Namespace) -> None:
     x1 = pcbnew.ToMM(bbox.GetRight()) - args.inset_mm
     y1 = pcbnew.ToMM(bbox.GetBottom()) - args.inset_mm
 
-    obstacles: list[tuple[float, float]] = []
+    pad_boxes: list[tuple[float, float, float, float, bool, float, float, float]] = []
     for fp in board.GetFootprints():
         for p in fp.Pads():
-            pos = p.GetPosition()
-            obstacles.append((pcbnew.ToMM(pos.x), pcbnew.ToMM(pos.y)))
+            bb = p.GetBoundingBox()
+            pp = p.GetPosition()
+            ds = p.GetDrillSize()
+            hr = max(pcbnew.ToMM(ds.x), pcbnew.ToMM(ds.y)) / 2.0
+            is_th = p.GetAttribute() != pcbnew.PAD_ATTRIB_SMD
+            pad_boxes.append((
+                pcbnew.ToMM(bb.GetLeft()), pcbnew.ToMM(bb.GetTop()),
+                pcbnew.ToMM(bb.GetRight()), pcbnew.ToMM(bb.GetBottom()),
+                is_th, pcbnew.ToMM(pp.x), pcbnew.ToMM(pp.y), hr,
+            ))
+    via_obs: list[tuple[float, float, float, float]] = []
+    seg_obs: list[tuple[float, float, float, float, float]] = []
     for tr in board.GetTracks():
         if tr.Type() == pcbnew.PCB_VIA_T:
             pos = tr.GetPosition()
-            obstacles.append((pcbnew.ToMM(pos.x), pcbnew.ToMM(pos.y)))
+            via_obs.append((
+                pcbnew.ToMM(pos.x), pcbnew.ToMM(pos.y),
+                pcbnew.ToMM(tr.GetWidth(pcbnew.F_Cu)) / 2.0,
+                pcbnew.ToMM(tr.GetDrillValue()) / 2.0,
+            ))
         else:
             s, e = tr.GetStart(), tr.GetEnd()
-            obstacles.append((pcbnew.ToMM(s.x), pcbnew.ToMM(s.y)))
-            obstacles.append((pcbnew.ToMM(e.x), pcbnew.ToMM(e.y)))
-            obstacles.append(((pcbnew.ToMM(s.x) + pcbnew.ToMM(e.x)) / 2, (pcbnew.ToMM(s.y) + pcbnew.ToMM(e.y)) / 2))
+            seg_obs.append((
+                pcbnew.ToMM(s.x), pcbnew.ToMM(s.y),
+                pcbnew.ToMM(e.x), pcbnew.ToMM(e.y),
+                pcbnew.ToMM(tr.GetWidth()) / 2.0,
+            ))
 
     candidates: list[tuple[float, float]] = []
     x = x0
@@ -101,9 +306,33 @@ def cmd_add_gnd_stitch_vias(args: argparse.Namespace) -> None:
         candidates.extend([(x0, y), (x1, y)])
         y += args.pitch_mm
 
+    via_r = 0.3
+    drill_r = 0.15
+    h2h = 0.25
+    clr = max(args.clearance_mm, 0.22)
     added = 0
     for cx, cy in candidates:
-        if any(math.hypot(cx - ox, cy - oy) < args.clearance_mm for ox, oy in obstacles):
+        blocked = False
+        for px0, py0, px1, py1, is_th, hx, hy, hr in pad_boxes:
+            if _pt_box_dist(cx, cy, px0, py0, px1, py1) < via_r + clr:
+                blocked = True
+                break
+            if is_th and hr > 0.0 and math.hypot(cx - hx, cy - hy) < drill_r + hr + h2h:
+                blocked = True
+                break
+        if blocked:
+            continue
+        for vx, vy, vr, dr in via_obs:
+            if math.hypot(cx - vx, cy - vy) < max(via_r + vr + clr, drill_r + dr + h2h):
+                blocked = True
+                break
+        if blocked:
+            continue
+        for ax, ay, bx, by, sr in seg_obs:
+            if _pt_seg_dist(cx, cy, ax, ay, bx, by) < via_r + sr + clr:
+                blocked = True
+                break
+        if blocked:
             continue
         via = pcbnew.PCB_VIA(board)
         via.SetPosition(pcbnew.VECTOR2I(pcbnew.FromMM(cx), pcbnew.FromMM(cy)))
@@ -112,7 +341,7 @@ def cmd_add_gnd_stitch_vias(args: argparse.Namespace) -> None:
         board.Add(via)
         via.SetNetCode(gnd_code)
         assert via.GetNetname() == "GND"
-        obstacles.append((cx, cy))
+        via_obs.append((cx, cy, via_r, drill_r))
         added += 1
 
     pcbnew.ZONE_FILLER(board).Fill(board.Zones())
@@ -433,6 +662,56 @@ def cmd_check_power_pads(args: argparse.Namespace) -> None:
     print(f"Power pads lacking local fanout/via/PTH: {unconnected_plane}")
 
 
+def _pt_seg_dist(px: float, py: float, ax: float, ay: float, bx: float, by: float) -> float:
+    dx, dy = bx - ax, by - ay
+    len2 = dx * dx + dy * dy
+    if len2 <= 1e-12:
+        return math.hypot(px - ax, py - ay)
+    t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / len2))
+    return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+
+
+def _orient(ax: float, ay: float, bx: float, by: float, cx: float, cy: float) -> float:
+    return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+
+
+def _segs_intersect(ax: float, ay: float, bx: float, by: float, cx: float, cy: float, dx: float, dy: float) -> bool:
+    o1 = _orient(ax, ay, bx, by, cx, cy)
+    o2 = _orient(ax, ay, bx, by, dx, dy)
+    o3 = _orient(cx, cy, dx, dy, ax, ay)
+    o4 = _orient(cx, cy, dx, dy, bx, by)
+    return (o1 * o2 < 0.0 and o3 * o4 < 0.0)
+
+
+def _seg_seg_dist(ax: float, ay: float, bx: float, by: float, cx: float, cy: float, dx: float, dy: float) -> float:
+    if _segs_intersect(ax, ay, bx, by, cx, cy, dx, dy):
+        return 0.0
+    return min(
+        _pt_seg_dist(ax, ay, cx, cy, dx, dy),
+        _pt_seg_dist(bx, by, cx, cy, dx, dy),
+        _pt_seg_dist(cx, cy, ax, ay, bx, by),
+        _pt_seg_dist(dx, dy, ax, ay, bx, by),
+    )
+
+
+def _pt_box_dist(px: float, py: float, x0: float, y0: float, x1: float, y1: float) -> float:
+    dx = max(x0 - px, 0.0, px - x1)
+    dy = max(y0 - py, 0.0, py - y1)
+    return math.hypot(dx, dy)
+
+
+def _seg_box_dist(ax: float, ay: float, bx: float, by: float, x0: float, y0: float, x1: float, y1: float) -> float:
+    if (x0 <= ax <= x1 and y0 <= ay <= y1) or (x0 <= bx <= x1 and y0 <= by <= y1):
+        return 0.0
+    edges = (
+        (x0, y0, x1, y0),
+        (x1, y0, x1, y1),
+        (x1, y1, x0, y1),
+        (x0, y1, x0, y0),
+    )
+    return min(_seg_seg_dist(ax, ay, bx, by, ex0, ey0, ex1, ey1) for ex0, ey0, ex1, ey1 in edges)
+
+
 def cmd_fanout_pads(args: argparse.Namespace) -> None:
     """Drop clearance-checked short stub + through-via fanouts for SMD pads on target net(s)."""
     board = pcbnew.LoadBoard(str(args.pcb))
@@ -443,18 +722,88 @@ def cmd_fanout_pads(args: argparse.Namespace) -> None:
     net_codes = {n: resolve_net_code(board, n) for n in args.nets}
     refs_filter = set(args.refs or [])
     via_r = args.via_size / 2.0
-    clr = args.clearance_mm
+    via_drill_r = args.via_drill / 2.0
+    stub_r = args.stub_width / 2.0
+    clr = max(args.clearance_mm, 0.22)
+    h2h = 0.25
 
-    obstacles: list[tuple[float, float, float, str]] = []
+    pad_boxes: list[tuple[float, float, float, float, str, str, bool, float, float, float]] = []
+    # (x0, y0, x1, y1, net, key, is_th, hx, hy, hr)
+    via_obs: list[tuple[float, float, float, float, str]] = []
+    # (x, y, copper_r, drill_r, net)
+    seg_obs: list[tuple[float, float, float, float, float, int, str]] = []
+    # (ax, ay, bx, by, half_w, layer_id, net)
+
     for fp in board.GetFootprints():
+        ref = fp.GetReference()
         for pd in fp.Pads():
-            p = pd.GetPosition()
-            r = max(pcbnew.ToMM(pd.GetSize().x), pcbnew.ToMM(pd.GetSize().y)) / 2.0
-            obstacles.append((pcbnew.ToMM(p.x), pcbnew.ToMM(p.y), r, pd.GetNetname()))
+            bb = pd.GetBoundingBox()
+            x0, y0 = pcbnew.ToMM(bb.GetLeft()), pcbnew.ToMM(bb.GetTop())
+            x1, y1 = pcbnew.ToMM(bb.GetRight()), pcbnew.ToMM(bb.GetBottom())
+            pp = pd.GetPosition()
+            hx, hy = pcbnew.ToMM(pp.x), pcbnew.ToMM(pp.y)
+            ds = pd.GetDrillSize()
+            hr = max(pcbnew.ToMM(ds.x), pcbnew.ToMM(ds.y)) / 2.0
+            is_th = pd.GetAttribute() != pcbnew.PAD_ATTRIB_SMD
+            pad_boxes.append((x0, y0, x1, y1, pd.GetNetname(), f"{ref}.{pd.GetNumber()}:{hx:.3f},{hy:.3f}", is_th, hx, hy, hr))
+
     for tr in board.GetTracks():
+        nn = tr.GetNetname()
         if tr.Type() == pcbnew.PCB_VIA_T:
             p = tr.GetPosition()
-            obstacles.append((pcbnew.ToMM(p.x), pcbnew.ToMM(p.y), pcbnew.ToMM(tr.GetWidth(pcbnew.F_Cu)) / 2.0, tr.GetNetname()))
+            via_obs.append((
+                pcbnew.ToMM(p.x),
+                pcbnew.ToMM(p.y),
+                pcbnew.ToMM(tr.GetWidth(pcbnew.F_Cu)) / 2.0,
+                pcbnew.ToMM(tr.GetDrillValue()) / 2.0,
+                nn,
+            ))
+        else:
+            a, b = tr.GetStart(), tr.GetEnd()
+            seg_obs.append((
+                pcbnew.ToMM(a.x),
+                pcbnew.ToMM(a.y),
+                pcbnew.ToMM(b.x),
+                pcbnew.ToMM(b.y),
+                pcbnew.ToMM(tr.GetWidth()) / 2.0,
+                int(tr.GetLayer()),
+                nn,
+            ))
+
+    def _pad_connected(x0: float, y0: float, x1: float, y1: float, layer_id: int, nn: str) -> bool:
+        for vx, vy, vr, _dr, vn in via_obs:
+            if vn == nn and _pt_box_dist(vx, vy, x0, y0, x1, y1) <= vr + 0.05:
+                return True
+        for ax, ay, bx, by, sr, lid, sn in seg_obs:
+            if sn == nn and lid == layer_id and _seg_box_dist(ax, ay, bx, by, x0, y0, x1, y1) <= sr + 0.05:
+                return True
+        return False
+
+    def _site_clear(px: float, py: float, vx: float, vy: float, pad_layer: int, pad_key: str, nn: str) -> bool:
+        if not (bx0 <= vx <= bx1 and by0 <= vy <= by1):
+            return False
+        for x0, y0, x1, y1, pn, pkey, is_th, hx, hy, hr in pad_boxes:
+            if pkey == pad_key:
+                continue
+            if is_th and hr > 0.0 and math.hypot(vx - hx, vy - hy) < via_drill_r + hr + h2h:
+                return False
+            if pn == nn and not is_th:
+                continue
+            if _pt_box_dist(vx, vy, x0, y0, x1, y1) < via_r + clr:
+                return False
+            if _seg_box_dist(px, py, vx, vy, x0, y0, x1, y1) < stub_r + clr:
+                return False
+        for ox, oy, orad, odr, _on in via_obs:
+            if math.hypot(vx - ox, vy - oy) < max(via_r + orad + clr, via_drill_r + odr + h2h):
+                return False
+            if _pt_seg_dist(ox, oy, px, py, vx, vy) < stub_r + orad + clr:
+                return False
+        for ax, ay, bx, by, sr, lid, sn in seg_obs:
+            if _pt_seg_dist(vx, vy, ax, ay, bx, by) < via_r + sr + clr:
+                return False
+            if lid == pad_layer and sn != nn and _seg_seg_dist(px, py, vx, vy, ax, ay, bx, by) < stub_r + sr + clr:
+                return False
+        return True
 
     placed = 0
     skipped = 0
@@ -469,19 +818,21 @@ def cmd_fanout_pads(args: argparse.Namespace) -> None:
                 continue
             pp = pd.GetPosition()
             px, py = pcbnew.ToMM(pp.x), pcbnew.ToMM(pp.y)
-            if any(on == nn and math.hypot(px - ox, py - oy) <= 0.8 for ox, oy, _r, on in obstacles if on == nn and (ox, oy) != (px, py)):
+            bb = pd.GetBoundingBox()
+            x0, y0 = pcbnew.ToMM(bb.GetLeft()), pcbnew.ToMM(bb.GetTop())
+            x1, y1 = pcbnew.ToMM(bb.GetRight()), pcbnew.ToMM(bb.GetBottom())
+            pad_layer = int(pd.GetLayerSet().Seq()[0])
+            pad_key = f"{ref}.{pd.GetNumber()}:{px:.3f},{py:.3f}"
+            if _pad_connected(x0, y0, x1, y1, pad_layer, nn):
                 continue
-            pad_layer = pd.GetLayerSet().Seq()[0]
+
             chosen = None
-            for dist in (0.7, 0.9, 1.15, 1.45):
+            for dist in (0.65, 0.85, 1.05, 1.30, 1.55, 1.85, 2.20, 2.60, 3.00):
                 for dx, dy in dirs:
                     vx, vy = px + dx * dist, py + dy * dist
-                    if not (bx0 <= vx <= bx1 and by0 <= vy <= by1):
-                        continue
-                    if any(math.hypot(vx - ox, vy - oy) < via_r + orad + clr for ox, oy, orad, _on in obstacles):
-                        continue
-                    chosen = (vx, vy)
-                    break
+                    if _site_clear(px, py, vx, vy, pad_layer, pad_key, nn):
+                        chosen = (vx, vy)
+                        break
                 if chosen:
                     break
             if not chosen:
@@ -507,7 +858,8 @@ def cmd_fanout_pads(args: argparse.Namespace) -> None:
             via.SetNetCode(net_codes[nn])
             assert via.GetNetname() == nn
 
-            obstacles.append((vx, vy, via_r, nn))
+            via_obs.append((vx, vy, via_r, via_drill_r, nn))
+            seg_obs.append((px, py, vx, vy, stub_r, pad_layer, nn))
             placed += 1
             print(f"  ADD  {ref}.{pd.GetNumber()} [{nn}] -> via ({vx:.2f}, {vy:.2f})")
 
@@ -525,12 +877,34 @@ def main() -> None:
     az.add_argument("pcb", type=Path)
     az.add_argument("--net", required=True)
     az.add_argument("--layer", default="F.Cu")
-    az.add_argument("--x0", type=float, required=True)
-    az.add_argument("--y0", type=float, required=True)
-    az.add_argument("--x1", type=float, required=True)
-    az.add_argument("--y1", type=float, required=True)
+    az.add_argument("--x0", type=float, default=None)
+    az.add_argument("--y0", type=float, default=None)
+    az.add_argument("--x1", type=float, default=None)
+    az.add_argument("--y1", type=float, default=None)
+    az.add_argument("--pts", nargs="+", default=None, help="Custom polygon vertices as x,y pairs")
     az.add_argument("--priority", type=int, default=1)
+    az.add_argument("--clearance", type=float, default=0.2)
+    az.add_argument("--min-thickness", type=float, default=0.2)
+    az.add_argument("--island-mode", type=int, choices=[0, 1, 2], default=0)
+    az.add_argument("--chamfer", type=float, default=0.0)
+    az.add_argument("--pad-connect", choices=["solid", "thermal"], default=None)
     az.add_argument("--out", type=Path, default=None)
+
+    ap = sub.add_parser("add-power-pour")
+    ap.add_argument("pcb", type=Path)
+    ap.add_argument("--nets", nargs="+", required=True)
+    ap.add_argument("--layer", default="F.Cu")
+    ap.add_argument("--pad-margin-mm", type=float, default=0.45)
+    ap.add_argument("--cluster-gap-mm", type=float, default=8.0)
+    ap.add_argument("--priority", type=int, default=2)
+    ap.add_argument("--clearance", type=float, default=0.2)
+    ap.add_argument("--min-thickness", type=float, default=0.2)
+    ap.add_argument("--chamfer", type=float, default=0.3)
+    ap.add_argument("--pad-connect", choices=["solid", "thermal"], default="solid")
+    ap.add_argument("--include-single", action="store_true")
+    ap.add_argument("--force", action="store_true")
+    ap.add_argument("--refill", action="store_true")
+    ap.add_argument("--out", type=Path, default=None)
 
     bp = sub.add_parser("add-bcu-gnd-pour")
     bp.add_argument("pcb", type=Path)
@@ -598,6 +972,7 @@ def main() -> None:
     args = parser.parse_args()
     {
         "add-zone": cmd_add_zone,
+        "add-power-pour": cmd_add_power_pour,
         "add-bcu-gnd-pour": cmd_add_bcu_gnd_pour,
         "add-gnd-stitch-vias": cmd_add_gnd_stitch_vias,
         "add-ep-vias": cmd_add_ep_vias,

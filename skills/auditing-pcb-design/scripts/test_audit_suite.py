@@ -828,7 +828,9 @@ class TestToolingAndBatchCli(unittest.TestCase):
         spec.loader.exec_module(pcb_mod)
 
         with self.assertRaises(SystemExit):
-            pcb_mod.resolve_target("layout-check", ["float"])
+            pcb_mod.resolve_target("check-via-in-pad", ["float"])
+        lc = pcb_mod.resolve_target("layout-check", ["float"])
+        self.assertTrue(lc[0].endswith(".kicad_pcb"))
         self.assertEqual(pcb_mod.resolve_target("free-grid", ["--w", "4"]), ["--w", "4"])
         mv = pcb_mod.resolve_target("move-fp", ["R12", "--x", "10", "--y", "20"])
         self.assertTrue(mv[0].endswith(".kicad_pcb") and mv[1] == "R12")

@@ -6,6 +6,8 @@ from __future__ import annotations
 import argparse
 import contextlib
 import io
+import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -19,6 +21,7 @@ sys.path.insert(0, str(AGENTS_DIR / "skills" / "editing-kicad-pcb" / "scripts"))
 
 import kicad_ipc_helpers  # noqa: E402
 import pcb  # noqa: E402
+import placement_tools  # noqa: E402
 
 
 def run_cli(func, namespace: argparse.Namespace) -> tuple[int, str]:
@@ -1018,6 +1021,246 @@ class NewCliToolsTests(unittest.TestCase):
         import datasheet_tool
         self.assertEqual(datasheet_tool.parse_page_spec("1,3-5"), {1, 3, 4, 5})
         self.assertIsNone(datasheet_tool.parse_page_spec(None))
+
+    def test_load_project_via_defaults_and_timeout_delta(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pcb_path = Path(tmp) / "board.kicad_pcb"
+            pcb_path.write_text("(kicad_pcb)\n", encoding="utf-8")
+            pro_path = Path(tmp) / "board.kicad_pro"
+            pro_path.write_text(json.dumps({
+                "board": {"design_settings": {"rules": {"min_via_annular_width": 0.15, "min_via_diameter": 0.5}}},
+                "net_settings": {"classes": [{"name": "Default", "via_diameter": 0.5, "via_drill": 0.3}]},
+            }), encoding="utf-8")
+            self.assertEqual(kicad_ipc_helpers.load_project_via_defaults(pcb_path), (0.6, 0.3))
+
+            args = argparse.Namespace(
+                nets=["SIG1"], track_width=None, force_reroute=False, power_nets=[], power_nets_widths=[],
+                ordering=None, via_cost=None, via_size=None, via_drill=None, bus=False,
+                length_match_groups=[], length_match_tolerance=None,
+            )
+            cmd = kicad_ipc_helpers.build_route_command(args, "kpy.exe", Path("route.py"), pcb_path, pcb_path)
+            self.assertEqual(cmd[cmd.index("--via-size") + 1], "0.6")
+            self.assertEqual(cmd[cmd.index("--via-drill") + 1], "0.3")
+
+            args.pcb = pcb_path
+            args.out = pcb_path
+            args.refill = False
+            args.reload = False
+            args.island_mode = -1
+            args.timeout = 1
+            with mock.patch.object(kicad_ipc_helpers, "find_kicad_cli", return_value="kicad-cli.exe"):
+                with mock.patch.object(kicad_ipc_helpers, "net_copper_stats", return_value={}):
+                    with mock.patch.object(kicad_ipc_helpers, "print_net_delta") as delta_fn:
+                        with mock.patch.object(Path, "exists", return_value=True):
+                            with mock.patch.object(
+                                kicad_ipc_helpers.subprocess,
+                                "run",
+                                side_effect=subprocess.TimeoutExpired("route.py", 1),
+                            ):
+                                with self.assertRaises(SystemExit):
+                                    kicad_ipc_helpers.cmd_route(args)
+            delta_fn.assert_called_once()
+
+    def test_placement_dry_run_moves_and_diff(self) -> None:
+        base = {
+            "board_bbox": [0.0, 0.0, 100.0, 100.0],
+            "fps": [
+                {
+                    "ref": "U1", "value": "MCU", "fpid": "QFN", "layer": "F.Cu",
+                    "x": 10.0, "y": 10.0, "rot": 0.0,
+                    "crt": [8.0, 8.0, 12.0, 12.0], "pad_bb": [9.0, 9.0, 11.0, 11.0],
+                    "bb": [8.0, 8.0, 4.0, 4.0],
+                    "pads": [["1", 10.0, 10.0, "SIG_A", 0.0, False]],
+                },
+                {
+                    "ref": "R1", "value": "10k", "fpid": "0603", "layer": "F.Cu",
+                    "x": 30.0, "y": 10.0, "rot": 0.0,
+                    "crt": [29.0, 9.0, 31.0, 11.0], "pad_bb": [29.5, 9.5, 30.5, 10.5],
+                    "bb": [29.0, 9.0, 2.0, 2.0],
+                    "pads": [["1", 30.0, 10.0, "SIG_A", 0.0, False]],
+                },
+            ],
+        }
+        moved = placement_tools.apply_moves_to_board_data(base, {"R1": [16.0, 10.0, 90.0]})
+        r1 = next(f for f in moved["fps"] if f["ref"] == "R1")
+        self.assertEqual((r1["x"], r1["y"], r1["rot"]), (16.0, 10.0, 90.0))
+        base_rep = placement_tools.analyze_placement(base)
+        cand_rep = placement_tools.analyze_placement(moved)
+        delta = placement_tools.diff_placement_reports(base, moved, base_rep, cand_rep)
+        self.assertLess(delta["signal_mst_delta_mm"], 0.0)
+        self.assertEqual(delta["top_net_deltas"][0]["net"], "SIG_A")
+        with self.assertRaises(ValueError):
+            placement_tools.apply_moves_to_board_data(base, {"NO_SUCH": [0.0, 0.0, 0.0]})
+
+    def test_route_scorecard_and_layout_check_cli_args(self) -> None:
+        self.assertNotIn("layout-check", pcb.NO_ARG_VERBS)
+        self.assertEqual(pcb.resolve_target("layout-check", []), [])
+        self.assertEqual(pcb.resolve_target("layout-check", ["trial.kicad_pcb"]), ["trial.kicad_pcb"])
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "trial.kicad_pcb"
+            p.write_text(
+                '(kicad_pcb\n'
+                '\t(footprint "R" (at 10 10 0) (property "Reference" "R1") (pad "1" smd rect (at 0 0) (net "SIG_DP1")))\n'
+                '\t(footprint "R" (at 20 10 0) (property "Reference" "R2") (pad "1" smd rect (at 0 0) (net "SIG_DP1")))\n'
+                '\t(footprint "R" (at 10 12 0) (property "Reference" "R3") (pad "1" smd rect (at 0 0) (net "SIG_DN1")))\n'
+                '\t(footprint "R" (at 20 12 0) (property "Reference" "R4") (pad "1" smd rect (at 0 0) (net "SIG_DN1")))\n'
+                '\t(segment (start 10 10) (end 15 10) (width 0.2) (layer "F.Cu") (net "SIG_DP1"))\n'
+                '\t(segment (start 15 10) (end 15 20) (width 0.2) (layer "B.Cu") (net "SIG_DP1"))\n'
+                '\t(segment (start 15 20) (end 20 10) (width 0.2) (layer "F.Cu") (net "SIG_DP1"))\n'
+                '\t(segment (start 10 12) (end 20 12) (width 0.2) (layer "F.Cu") (net "SIG_DN1"))\n'
+                '\t(via (at 15 10) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "SIG_DP1"))\n'
+                ')\n',
+                encoding="utf-8",
+            )
+            drc_mock = {
+                "violations": [
+                    {"severity": "error", "type": "clearance", "items": [{"description": "Zone [GND] on In1.Cu"}]},
+                    {"severity": "error", "type": "annular_width", "items": [{"description": "Via [SIG_DP1]"}]},
+                ],
+                "unconnected_items": [
+                    {"description": "Missing connection", "items": [
+                        {"description": "Pad 1 [SIG_X] of U1", "pos": {"x": 17.0, "y": 12.1}},
+                        {"description": "Pad 2 [SIG_X] of U2", "pos": {"x": 20.0, "y": 12.1}},
+                    ]},
+                ],
+            }
+            sc = kicad_ipc_helpers.compute_route_scorecard(p, drc_data=drc_mock)
+            self.assertEqual(sc["total_vias"], 1)
+            self.assertGreater(sc["signal_b_pct"], 0.0)
+            self.assertEqual(len(sc["diff_pairs"]), 1)
+            self.assertGreater(sc["diff_pairs"][0]["skew_mm"], 10.0)
+            self.assertEqual(sc["drc"]["errors_zone"], 1)
+            self.assertEqual(sc["drc"]["errors_non_zone"], 1)
+            self.assertEqual(sc["drc"]["unconnected_non_gnd"], 1)
+            self.assertIn("SIG_DN1", sc["drc"]["unconnected_details"][0]["nearest_track"])
+            txt = kicad_ipc_helpers.format_route_scorecard(sc)
+            self.assertIn("Scorecard (trial.kicad_pcb)", txt)
+
+            # Verify --hide-zone-errors ignores zone clearance errors for --fail-on-error
+            drc_payload = {
+                "violations": [
+                    {"severity": "error", "type": "clearance", "description": "zone", "items": [{"description": "Zone [GND]"}]},
+                ],
+                "unconnected_items": [],
+            }
+
+            def fake_run(cmd, capture_output=True, text=True):
+                out_idx = cmd.index("--output") + 1
+                Path(cmd[out_idx]).write_text(json.dumps(drc_payload), encoding="utf-8")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            drc_args = argparse.Namespace(
+                pcb=p, schematic_parity=False, json_out=None, max_items=10,
+                hide_zone_errors=True, fail_on_error=True,
+            )
+            buf = io.StringIO()
+            with mock.patch.object(kicad_ipc_helpers, "find_kicad_cli", return_value="kicad-cli.exe"):
+                with mock.patch.object(kicad_ipc_helpers.subprocess, "run", side_effect=fake_run):
+                    with contextlib.redirect_stdout(buf):
+                        kicad_ipc_helpers.cmd_drc(drc_args)
+            self.assertIn("0 non-zone, 1 zone", buf.getvalue())
+
+    def test_capped_via_parsing_and_auto_power_widths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "p.kicad_pcb"
+            pro = Path(tmp) / "p.kicad_pro"
+            pro.write_text(json.dumps({
+                "net_settings": {
+                    "classes": [
+                        {"name": "Default", "priority": 99, "track_width": 0.2},
+                        {"name": "Power_High", "priority": 0, "track_width": 0.8},
+                        {"name": "Power_Logic", "priority": 1, "track_width": 0.4},
+                    ],
+                    "netclass_patterns": [
+                        {"netclass": "Power_High", "pattern": "*12 V*"},
+                        {"netclass": "Power_Logic", "pattern": "3.3 V*"},
+                    ],
+                },
+            }), encoding="utf-8")
+            p.write_text(
+                '(kicad_pcb\n'
+                '\t(footprint "R" (at 10 10 0) (property "Reference" "R1") (pad "1" smd rect (at 0 0) (net "5 V")))\n'
+                '\t(segment (start 10 10) (end 15 10) (width 0.2) (layer "F.Cu") (net "5 V"))\n'
+                '\t(via (at 10 10) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (capping yes) (filling yes) (net "5 V"))\n'
+                ')\n',
+                encoding="utf-8",
+            )
+            auto_pw = kicad_ipc_helpers.load_project_power_widths(p, ["/PWR/12 V High", "3.3 V", "5 V"])
+            self.assertEqual(auto_pw, ([0.8, 0.4, 0.4], ["5 V"]))
+            sc = kicad_ipc_helpers.compute_route_scorecard(p)
+            self.assertEqual(sc["total_vias"], 1)
+            self.assertEqual(sc["via_in_pad_sites"], 1)
+            self.assertEqual(len(sc["power_width_issues"]), 1)
+            self.assertEqual(sc["power_width_issues"][0]["net"], "5 V")
+            self.assertIn("Thin power rails:", kicad_ipc_helpers.format_route_scorecard(sc))
+
+    def test_power_pour_cli_and_route_preflight_helpers(self) -> None:
+        self.assertIn("add-power-pour", pcb.IPC_VERBS)
+        self.assertIn("add-power-pour", pcb.MUTATING_VERBS)
+        self.assertIn("add-power-pour", pcb.PCB_ARG_VERBS)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "b.kicad_pcb"
+            dru = Path(tmp) / "b.kicad_dru"
+            dru.write_text(
+                '(version 1)\n'
+                '(rule "Power_High_to_USB_Isolation"\n'
+                '  (constraint clearance (min 0.4mm))\n'
+                '  (condition "A.NetName == \'Net-(J6-DP1)\' && B.NetName == \'12 V\'"))\n',
+                encoding="utf-8",
+            )
+            pads = "".join(
+                f'\t\t(pad "{i}" smd rect (at {i * 0.5:.2f} 0) (size 0.3 0.8) (layers "F.Cu") (net "SIG{i}"))\n'
+                for i in range(1, 10)
+            )
+            p.write_text(
+                '(kicad_pcb\n'
+                f'\t(footprint "QFP" (at 10 10 0) (property "Reference" "U2")\n{pads}\t)\n'
+                '\t(zone (net_name "GND") (layer "In1.Cu") (clearance 0.25) (min_thickness 0.2))\n'
+                ')\n',
+                encoding="utf-8",
+            )
+            dru_warns = kicad_ipc_helpers.check_dru_mixed_groups(p, ["Net-(J6-DP1)", "/stm32/NRST"])
+            self.assertEqual(len(dru_warns), 1)
+            self.assertIn("Power_High_to_USB_Isolation", dru_warns[0])
+            self.assertEqual(kicad_ipc_helpers.check_dru_mixed_groups(p, ["/stm32/NRST", "SWCLK"]), [])
+
+            gnd_warns = kicad_ipc_helpers.check_gnd_pour_fanout_clearance(p)
+            self.assertEqual(len(gnd_warns), 1)
+            self.assertIn("U2(0.50mm)", gnd_warns[0])
+
+        fake_stdout = (
+            'router: WARNING: plane web under U2 (0.5mm pitch)\n'
+            'router: Hint: 2 of this net\'s 2 pad(s) sit off the 0.1 mm grid\n'
+            'router: JSON_SUMMARY: {"successful": 4, "failed": 0, "multipoint_edges_failed": 3, '
+            '"rescue": {"recovered": ["12 V", "5 V"]}, "failed_single": [], "open_single": []}\n'
+        )
+        summary = kicad_ipc_helpers.summarize_krt_stdout(fake_stdout)
+        self.assertEqual(summary["routed"], 4)
+        self.assertEqual(summary["mp_edges_failed"], 3)
+        self.assertEqual(summary["rescued"], ["12 V", "5 V"])
+        self.assertEqual(summary["plane_web_refs"], ["U2"])
+        self.assertEqual(summary["off_grid_hints"], 1)
+
+        rt_args = argparse.Namespace(
+            nets=["A"], layers=["F.Cu", "B.Cu"], track_width=None, force_reroute=False,
+            power_nets=[], power_nets_widths=[], ordering=None, grid_step=0.05,
+            via_cost=None, via_size=0.6, via_drill=0.3, bus=False,
+            length_match_groups=[], length_match_tolerance=None,
+            fab_tier="standard", escalation="off", strict_sizes=False,
+        )
+        cmd = kicad_ipc_helpers.build_route_command(rt_args, "py", Path("route.py"), Path("in.kicad_pcb"), Path("out.kicad_pcb"))
+        self.assertIn("--grid-step", cmd)
+        self.assertEqual(cmd[cmd.index("--grid-step") + 1], "0.05")
+
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills" / "auditing-pcb-design" / "scripts"))
+        import layout_checks
+        txt = layout_checks.format_geometry_summary({
+            "power_polygons": {"trace_only": ["12 V", "5 V"]},
+            "copper_balance": {"by_layer_pct": {"F.Cu": 7.8, "B.Cu": 2.9}},
+        })
+        self.assertIn("TraceOnlyPwr=2", txt)
+        self.assertIn("Cu(F/B)=7.8/2.9%", txt)
 
 
 if __name__ == "__main__":

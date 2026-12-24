@@ -47,7 +47,14 @@ def _run_kicad_json(script: str) -> Any:
     marker = "__JSON_START__\n"
     idx = raw.rfind(marker)
     payload = raw[idx + len(marker) :] if idx >= 0 else raw
-    return json.loads(payload)
+    try:
+        return json.loads(payload)
+    except json.JSONDecodeError as exc:
+        obj, end = json.JSONDecoder().raw_decode(payload)
+        tail = payload[end:].strip()
+        if tail and all(ln.startswith("swig/python detected") for ln in tail.splitlines()):
+            return obj
+        raise exc
 
 
 def dump_board_json(pcb_path: Path) -> dict[str, Any]:
@@ -1078,16 +1085,140 @@ def cmd_inspect_board(args: argparse.Namespace) -> None:
         print(f"    [{kind}] net={z['net']!r} layers={','.join(z['layers'])} prio={z['priority']} {filled} name={z['name']!r}{extra}")
 
 
+def apply_moves_to_board_data(
+    data: dict[str, Any],
+    moves: dict[str, list[float] | tuple[float, float, float]],
+) -> dict[str, Any]:
+    """Return a copy of a board dump dict with REF -> [x, y, rot] transforms applied."""
+    import copy
+
+    out = copy.deepcopy(data)
+    by_ref = {fp["ref"]: fp for fp in out.get("fps", [])}
+    missing = sorted(r for r in moves if r not in by_ref)
+    if missing:
+        raise ValueError(f"Unknown footprint ref(s) in moves file: {', '.join(missing)}")
+
+    def _xform_pt(x: float, y: float, ox: float, oy: float, nx: float, ny: float, ca: float, sa: float) -> tuple[float, float]:
+        dx, dy = x - ox, y - oy
+        return nx + dx * ca - dy * sa, ny + dx * sa + dy * ca
+
+    def _xform_box(box: list[float], ox: float, oy: float, nx: float, ny: float, ca: float, sa: float) -> list[float]:
+        corners = (
+            (box[0], box[1]),
+            (box[2], box[1]),
+            (box[2], box[3]),
+            (box[0], box[3]),
+        )
+        pts = [_xform_pt(cx, cy, ox, oy, nx, ny, ca, sa) for cx, cy in corners]
+        return [
+            round(min(p[0] for p in pts), 4),
+            round(min(p[1] for p in pts), 4),
+            round(max(p[0] for p in pts), 4),
+            round(max(p[1] for p in pts), 4),
+        ]
+
+    for ref, pose in moves.items():
+        if not isinstance(pose, (list, tuple)) or len(pose) < 2:
+            raise ValueError(f"Invalid move entry for {ref}: expected [x, y, rot]")
+        fp = by_ref[ref]
+        ox, oy, orot = float(fp["x"]), float(fp["y"]), float(fp["rot"])
+        nx, ny = float(pose[0]), float(pose[1])
+        nrot = float(pose[2]) if len(pose) >= 3 else orot
+        ang = math.radians(-(nrot - orot))
+        ca, sa = math.cos(ang), math.sin(ang)
+
+        fp["x"] = round(nx, 4)
+        fp["y"] = round(ny, 4)
+        fp["rot"] = round(nrot, 3)
+        if fp.get("crt"):
+            fp["crt"] = _xform_box(fp["crt"], ox, oy, nx, ny, ca, sa)
+        if fp.get("pad_bb"):
+            fp["pad_bb"] = _xform_box(fp["pad_bb"], ox, oy, nx, ny, ca, sa)
+        if fp.get("bb") and len(fp["bb"]) == 4:
+            bx, by, bw, bh = fp["bb"]
+            nb = _xform_box([bx, by, bx + bw, by + bh], ox, oy, nx, ny, ca, sa)
+            fp["bb"] = [nb[0], nb[1], round(nb[2] - nb[0], 4), round(nb[3] - nb[1], 4)]
+        new_pads = []
+        for p in fp.get("pads", []):
+            px, py = _xform_pt(float(p[1]), float(p[2]), ox, oy, nx, ny, ca, sa)
+            new_pads.append([p[0], round(px, 4), round(py, 4), *p[3:]])
+        fp["pads"] = new_pads
+    return out
+
+
+def _per_net_mst_lengths(fps: list[dict[str, Any]], ignore_nets: set[str] | None = None) -> dict[str, float]:
+    by_net: dict[str, list[tuple[float, float, str]]] = {}
+    for fp in fps:
+        for p in fp.get("pads", []):
+            net = p[3]
+            if _is_power_or_unconn(net, ignore_nets):
+                continue
+            by_net.setdefault(net, []).append((float(p[1]), float(p[2]), f"{fp['ref']}.{p[0]}"))
+    out: dict[str, float] = {}
+    for net, pts in by_net.items():
+        edges = _net_mst_edges(pts)
+        out[net] = sum(abs(a[0] - b[0]) + abs(a[1] - b[1]) for a, b in edges)
+    return out
+
+
+def diff_placement_reports(
+    base_data: dict[str, Any],
+    cand_data: dict[str, Any],
+    base_rep: dict[str, Any],
+    cand_rep: dict[str, Any],
+    *,
+    top_n: int = 10,
+) -> dict[str, Any]:
+    """Compare baseline and candidate placement metrics and per-net signal MST deltas."""
+    b_mst = _per_net_mst_lengths(base_data.get("fps", []))
+    c_mst = _per_net_mst_lengths(cand_data.get("fps", []))
+    nets = sorted(set(b_mst) | set(c_mst))
+    net_deltas = []
+    for net in nets:
+        bm = b_mst.get(net, 0.0)
+        cm = c_mst.get(net, 0.0)
+        dm = cm - bm
+        if abs(dm) >= 0.05:
+            net_deltas.append({
+                "net": net,
+                "before_mm": round(bm, 2),
+                "after_mm": round(cm, 2),
+                "delta_mm": round(dm, 2),
+            })
+    net_deltas.sort(key=lambda r: -abs(r["delta_mm"]))
+
+    mst_b = sum(b_mst.values())
+    mst_c = sum(c_mst.values())
+    cr_b = (base_rep.get("mst_crossings") or {}).get("total", 0)
+    cr_c = (cand_rep.get("mst_crossings") or {}).get("total", 0)
+    return {
+        "hpwl_before_mm": round(base_rep["hpwl_mm"], 2),
+        "hpwl_after_mm": round(cand_rep["hpwl_mm"], 2),
+        "hpwl_delta_mm": round(cand_rep["hpwl_mm"] - base_rep["hpwl_mm"], 2),
+        "signal_mst_before_mm": round(mst_b, 2),
+        "signal_mst_after_mm": round(mst_c, 2),
+        "signal_mst_delta_mm": round(mst_c - mst_b, 2),
+        "crossings_before": cr_b,
+        "crossings_after": cr_c,
+        "crossings_delta": cr_c - cr_b,
+        "overlaps_before": len(base_rep["overlaps"]),
+        "overlaps_after": len(cand_rep["overlaps"]),
+        "top_net_deltas": net_deltas[:top_n],
+    }
+
+
 def cmd_check_placement(args: argparse.Namespace) -> None:
-    data = dump_board_json(Path(args.pcb))
+    if getattr(args, "from_json", None):
+        data = json.loads(Path(args.from_json).read_text(encoding="utf-8"))
+    else:
+        data = dump_board_json(Path(args.pcb))
     overrides = parse_override_bboxes(args.override_bbox)
     holes = parse_holes(args.hole, data["fps"]) if args.hole else None
     decap_caps = [c.strip() for c in args.caps.split(",") if c.strip()] if args.caps else None
     tall_refs = {t.strip() for t in args.tall.split(",") if t.strip()} if args.tall else None
     ic_refs = [c.strip() for c in args.ics.split(",") if c.strip()] if args.ics else None
 
-    rep = analyze_placement(
-        data,
+    analyze_kwargs = dict(
         overrides=overrides,
         holes=holes,
         min_gap=args.min_gap,
@@ -1102,10 +1233,35 @@ def cmd_check_placement(args: argparse.Namespace) -> None:
         decap_ic=args.ic,
         decap_caps=decap_caps,
     )
+    delta: dict[str, Any] | None = None
+    move_count = 0
+    if getattr(args, "moves", None):
+        moves = json.loads(Path(args.moves).read_text(encoding="utf-8"))
+        if not isinstance(moves, dict):
+            sys.exit("ERROR: --moves JSON must map REF -> [x, y, rot]")
+        move_count = len(moves)
+        base_rep = analyze_placement(data, **analyze_kwargs)
+        cand_data = apply_moves_to_board_data(data, moves)
+        rep = analyze_placement(cand_data, **analyze_kwargs)
+        delta = diff_placement_reports(data, cand_data, base_rep, rep)
+    else:
+        rep = analyze_placement(data, **analyze_kwargs)
     if args.json:
+        if delta is not None:
+            rep["delta"] = delta
         print(json.dumps(rep, indent=2))
     else:
-        print(f"Placement check: {Path(args.pcb).name} ({rep['footprint_count']} fps, {rep['signal_net_count']} nets, HPWL={rep['hpwl_mm']:.1f} mm)")
+        tag = f" [dry-run {move_count} moves]" if delta is not None else ""
+        print(f"Placement check: {Path(args.pcb).name}{tag} ({rep['footprint_count']} fps, {rep['signal_net_count']} nets, HPWL={rep['hpwl_mm']:.1f} mm)")
+        if delta is not None:
+            print(
+                f"  Delta vs base : HPWL {delta['hpwl_before_mm']:.1f}->{delta['hpwl_after_mm']:.1f} ({delta['hpwl_delta_mm']:+.1f} mm) | "
+                f"MST {delta['signal_mst_before_mm']:.1f}->{delta['signal_mst_after_mm']:.1f} ({delta['signal_mst_delta_mm']:+.1f} mm) | "
+                f"crossings {delta['crossings_before']}->{delta['crossings_after']} ({delta['crossings_delta']:+d}) | "
+                f"overlaps {delta['overlaps_before']}->{delta['overlaps_after']}"
+            )
+            for row in delta["top_net_deltas"][:10]:
+                print(f"    MST {row['net']:28s}: {row['before_mm']:6.2f} -> {row['after_mm']:6.2f} ({row['delta_mm']:+6.2f} mm)")
         print(f"  Overlaps      : {len(rep['overlaps'])}")
         for e in rep["overlaps"][:15]:
             print(f"    OVERLAP {e['a']:5s} <-> {e['b']:5s}  crt={e['crt_gap']:.2f}mm  pad={e['pad_gap']:.2f}mm")
@@ -1639,6 +1795,8 @@ def build_parser() -> argparse.ArgumentParser:
     cp.add_argument("--ics", default=None, help="Comma-separated fine-pitch IC refs")
     cp.add_argument("--ic", default=None, help="Reference IC for decoupling distance check")
     cp.add_argument("--caps", default=None, help="Comma-separated decoupling cap refs for --ic")
+    cp.add_argument("--moves", type=Path, default=None, help="Dry-run JSON mapping ref -> [x, y, rot] and print delta vs baseline")
+    cp.add_argument("--from-json", type=Path, default=None, help="Reuse a saved board dump JSON instead of loading pcbnew")
     cp.add_argument("--fail-on-overlap", action="store_true")
     cp.add_argument("--json", action="store_true")
 

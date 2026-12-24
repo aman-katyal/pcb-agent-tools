@@ -1326,7 +1326,16 @@ LAYOUT_GEOMETRY_KEYS: tuple[tuple[str, str], ...] = (
 
 def format_geometry_summary(lq: dict) -> str:
     """Format canonical single-line geometry counters for CLI summaries and verify gates."""
-    return " | ".join(f"{label}={len(lq.get(key, []))}" for label, key in LAYOUT_GEOMETRY_KEYS)
+    parts = [f"{label}={len(lq.get(key, []))}" for label, key in LAYOUT_GEOMETRY_KEYS]
+    pp = lq.get("power_polygons")
+    if isinstance(pp, dict) and "trace_only" in pp:
+        parts.append(f"TraceOnlyPwr={len(pp.get('trace_only', []))}")
+    cb = lq.get("copper_balance")
+    if isinstance(cb, dict):
+        bl = cb.get("by_layer_pct") or {}
+        if "F.Cu" in bl and "B.Cu" in bl:
+            parts.append(f"Cu(F/B)={bl['F.Cu']:.1f}/{bl['B.Cu']:.1f}%")
+    return " | ".join(parts)
 
 
 def check_excessive_vias(

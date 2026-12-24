@@ -1,6 +1,7 @@
 """Reusable KiCad 10 live IPC helpers (kipy) for safe placement, via-in-pad checks, and DRC-safe track widening."""
 
 import argparse
+import fnmatch
 import json
 import math
 import os
@@ -41,7 +42,7 @@ _SEGMENT_RE = re.compile(
 )
 _VIA_RE = re.compile(
     r"\(via\s+\(at\s+([-\d.]+)\s+([-\d.]+)\)\s+\(size\s+([-\d.]+)\)\s+\(drill\s+([-\d.]+)\)\s+"
-    r"\(layers\s+\"([^\"]+)\"\s+\"([^\"]+)\"\)\s+\(net\s+\"([^\"]*)\"\)",
+    r"\(layers\s+\"([^\"]+)\"\s+\"([^\"]+)\"\)\s+(?:(?:\((?:capping|filling|tenting|free|locked|remove_unused_layers|keep_end_layers)\b[^)]*\))\s+)*\(net\s+\"([^\"]*)\"\)",
     re.S,
 )
 
@@ -317,7 +318,314 @@ def cmd_clean_dangling(args: argparse.Namespace) -> None:
         _reload_gui()
 
 
-def cmd_layout_check(_args: argparse.Namespace) -> None:
+def _is_power_or_gnd_net(name: str) -> bool:
+    if not name or name == "GND" or name.startswith("unconnected-"):
+        return True
+    return bool(re.search(
+        r"(?:^|/|\b)(?:GND|AGND|PGND|VBUS|VBAT|VIN\d*|SW\d*|\+?\d+(?:\.\d+)?\s*V)(?:$|/|\b)",
+        name,
+        re.IGNORECASE,
+    ))
+
+
+def _manhattan_mst_len(pts: list[tuple[float, float]]) -> float:
+    if len(pts) < 2:
+        return 0.0
+    used = {0}
+    total = 0.0
+    while len(used) < len(pts):
+        best = float("inf")
+        best_j = -1
+        for i in used:
+            xi, yi = pts[i]
+            for j in range(len(pts)):
+                if j in used:
+                    continue
+                d = abs(xi - pts[j][0]) + abs(yi - pts[j][1])
+                if d < best:
+                    best = d
+                    best_j = j
+        used.add(best_j)
+        total += best
+    return total
+
+
+def _parse_pad_positions(pcb_text: str) -> dict[str, list[tuple[float, float]]]:
+    """Extract absolute (x, y) pad positions per net directly from .kicad_pcb text."""
+    by_net: dict[str, list[tuple[float, float]]] = defaultdict(list)
+    for m in re.finditer(
+        r'\(footprint\s+"[^"]+"(.*?)(?=\n\t\(footprint\s+|\n\t\(gr_|\n\t\(segment|\n\t\(via|\n\t\(zone|\Z)',
+        pcb_text,
+        re.S,
+    ):
+        body = m.group(1)
+        header = body.split("(pad ", 1)[0]
+        at_m = re.search(r'\(at\s+([-\d.]+)\s+([-\d.]+)(?:\s+([-\d.]+))?\)', header)
+        if not at_m:
+            continue
+        fx, fy = float(at_m.group(1)), float(at_m.group(2))
+        frot = float(at_m.group(3)) if at_m.group(3) else 0.0
+        ang = math.radians(-frot)
+        ca, sa = math.cos(ang), math.sin(ang)
+        for pad_blk in body.split("(pad ")[1:]:
+            nm = re.search(r'\(net\s+(?:"([^"]*)"|(\d+)\s+"([^"]*)")\)', pad_blk)
+            net = (nm.group(1) if nm.group(1) is not None else nm.group(3)) if nm else ""
+            if not net or net.startswith("unconnected-"):
+                continue
+            pm = re.search(r'\(at\s+([-\d.]+)\s+([-\d.]+)', pad_blk)
+            if not pm:
+                continue
+            dx, dy = float(pm.group(1)), float(pm.group(2))
+            by_net[net].append((fx + dx * ca - dy * sa, fy + dx * sa + dy * ca))
+    return by_net
+
+
+def _classify_zone_drc_error(item: dict) -> bool:
+    if item.get("type") not in ("clearance", "hole_clearance"):
+        return False
+    return any("zone" in (it.get("description") or "").lower() for it in item.get("items", []))
+
+
+def compute_route_scorecard(
+    pcb_path: Path,
+    *,
+    top_n: int = 10,
+    drc_data: dict | None = None,
+) -> dict:
+    """Compute a route-to-placement scorecard (detour ratios, B.Cu%, vias, DRC summary)."""
+    text = pcb_path.read_text(encoding="utf-8", errors="replace")
+    pad_pts = _parse_pad_positions(text)
+
+    segs_geom: list[tuple[str, str, float, float, float, float]] = []
+    per_net: dict[str, dict] = {}
+    for m in _SEGMENT_RE.finditer(text):
+        x1, y1, x2, y2 = float(m.group(1)), float(m.group(2)), float(m.group(3)), float(m.group(4))
+        w, layer, net = float(m.group(5)), m.group(6), m.group(7)
+        if not net:
+            continue
+        length = math.hypot(x2 - x1, y2 - y1)
+        segs_geom.append((net, layer, x1, y1, x2, y2))
+        st = per_net.setdefault(net, {"f_mm": 0.0, "b_mm": 0.0, "segs": 0, "vias": 0, "widths": set()})
+        if layer == "F.Cu":
+            st["f_mm"] += length
+        elif layer == "B.Cu":
+            st["b_mm"] += length
+        st["segs"] += 1
+        st["widths"].add(round(w, 3))
+
+    vias: list[tuple[str, float, float, float, float]] = []
+    for m in _VIA_RE.finditer(text):
+        vx, vy, sz, dr, _, _, net = (
+            float(m.group(1)), float(m.group(2)), float(m.group(3)), float(m.group(4)),
+            m.group(5), m.group(6), m.group(7),
+        )
+        vias.append((net, vx, vy, sz, dr))
+        st = per_net.setdefault(net, {"f_mm": 0.0, "b_mm": 0.0, "segs": 0, "vias": 0, "widths": set()})
+        st["vias"] += 1
+
+    detours = []
+    sig_f = sig_b = 0.0
+    sig_vias = pwr_vias = 0
+    for net, st in per_net.items():
+        actual = st["f_mm"] + st["b_mm"]
+        is_pwr = _is_power_or_gnd_net(net)
+        if is_pwr:
+            pwr_vias += st["vias"]
+            continue
+        sig_f += st["f_mm"]
+        sig_b += st["b_mm"]
+        sig_vias += st["vias"]
+        mst = _manhattan_mst_len(pad_pts.get(net, []))
+        ratio = (actual / mst) if mst > 0.5 else 1.0
+        if actual >= 2.0:
+            detours.append({
+                "net": net,
+                "ratio": round(ratio, 2),
+                "actual_mm": round(actual, 2),
+                "mst_mm": round(mst, 2),
+                "b_pct": round(100.0 * st["b_mm"] / actual, 1) if actual > 0 else 0.0,
+                "vias": st["vias"],
+                "widths": sorted(st["widths"]),
+            })
+    detours.sort(key=lambda r: (-r["ratio"], -r["actual_mm"]))
+
+    sig_total = sig_f + sig_b
+    via_in_pad = 0
+    for _, vx, vy, _, _ in vias:
+        for pts in pad_pts.values():
+            if any(abs(vx - px) <= 0.35 and abs(vy - py) <= 0.35 for px, py in pts):
+                via_in_pad += 1
+                break
+
+    pair_groups: dict[str, dict[str, str]] = defaultdict(dict)
+    for name in sorted(per_net):
+        pm = re.match(r"^(.*?)(DP|DN|D\+|D-|_P|_N)(\d*\)?)$", name)
+        if not pm:
+            continue
+        stem = f"{pm.group(1)}*{pm.group(3)}"
+        pol = "P" if pm.group(2) in ("DP", "D+", "_P") else "N"
+        pair_groups[stem][pol] = name
+    diff_pairs = []
+    for stem, sides in sorted(pair_groups.items()):
+        if "P" in sides and "N" in sides:
+            sp, sn = per_net[sides["P"]], per_net[sides["N"]]
+            pl = sp["f_mm"] + sp["b_mm"]
+            nl = sn["f_mm"] + sn["b_mm"]
+            diff_pairs.append({
+                "stem": stem,
+                "p_net": sides["P"],
+                "n_net": sides["N"],
+                "p_mm": round(pl, 2),
+                "n_mm": round(nl, 2),
+                "p_vias": sp["vias"],
+                "n_vias": sn["vias"],
+                "skew_mm": round(abs(pl - nl), 2),
+            })
+
+    sc: dict = {
+        "pcb": pcb_path.name,
+        "signal_f_mm": round(sig_f, 2),
+        "signal_b_mm": round(sig_b, 2),
+        "signal_total_mm": round(sig_total, 2),
+        "signal_b_pct": round(100.0 * sig_b / sig_total, 1) if sig_total > 0 else 0.0,
+        "total_vias": len(vias),
+        "signal_vias": sig_vias,
+        "power_vias": pwr_vias,
+        "via_in_pad_sites": via_in_pad,
+        "diff_pairs": diff_pairs,
+        "top_detours": detours[:top_n],
+        "power_width_issues": _find_power_width_issues(pcb_path, per_net),
+    }
+
+    if drc_data is not None:
+        violations = drc_data.get("violations", [])
+        errors = [v for v in violations if v.get("severity") == "error"]
+        zone_errors = sum(1 for v in errors if _classify_zone_drc_error(v))
+        annular = sum(1 for v in errors if v.get("type") == "annular_width")
+        unconn_all = drc_data.get("unconnected_items", [])
+        non_gnd_unconn = []
+        for u in unconn_all:
+            desc = u.get("description") or ""
+            items = u.get("items", [])
+            if any("net gnd" in ((it.get("description") or "").lower()) or "[gnd]" in ((it.get("description") or "").lower()) for it in items):
+                continue
+            blocker = None
+            if items and segs_geom:
+                pos = items[0].get("pos") or {}
+                if "x" in pos and "y" in pos:
+                    ux, uy = float(pos["x"]), float(pos["y"])
+                    best_d = 999.0
+                    for snet, slayer, x1, y1, x2, y2 in segs_geom:
+                        dx, dy = x2 - x1, y2 - y1
+                        denom = dx * dx + dy * dy
+                        t = max(0.0, min(1.0, ((ux - x1) * dx + (uy - y1) * dy) / denom)) if denom > 1e-9 else 0.0
+                        d = math.hypot(ux - (x1 + t * dx), uy - (y1 + t * dy))
+                        if d < best_d:
+                            best_d = d
+                            blocker = f"{snet} ({slayer}, {d:.2f}mm)"
+            non_gnd_unconn.append({
+                "description": desc,
+                "items": [it.get("description", "") for it in items[:2]],
+                "nearest_track": blocker,
+            })
+        sc["drc"] = {
+            "errors_total": len(errors),
+            "errors_non_zone": len(errors) - zone_errors,
+            "errors_zone": zone_errors,
+            "annular_width_errors": annular,
+            "unconnected_total": len(unconn_all),
+            "unconnected_non_gnd": len(non_gnd_unconn),
+            "unconnected_details": non_gnd_unconn[:top_n],
+        }
+    return sc
+
+
+def format_route_scorecard(sc: dict) -> str:
+    lines = [
+        f"Scorecard ({sc['pcb']}): sig={sc['signal_total_mm']:.1f}mm "
+        f"(F={sc['signal_f_mm']:.1f}, B={sc['signal_b_mm']:.1f} [{sc['signal_b_pct']:.1f}%]) | "
+        f"vias={sc['total_vias']} (sig={sc['signal_vias']}, pwr={sc['power_vias']}) | "
+        f"via_in_pad={sc['via_in_pad_sites']}",
+    ]
+    for dp in sc.get("diff_pairs", []):
+        lines.append(
+            f"  DiffPair {dp['stem']}: P={dp['p_mm']:.2f}mm ({dp['p_vias']}v) | "
+            f"N={dp['n_mm']:.2f}mm ({dp['n_vias']}v) | skew={dp['skew_mm']:.2f}mm"
+        )
+    if sc.get("drc"):
+        d = sc["drc"]
+        lines.append(
+            f"  DRC: {d['errors_non_zone']} non-zone err, {d['errors_zone']} zone err, "
+            f"{d['annular_width_errors']} annular | "
+            f"unconn: {d['unconnected_non_gnd']} non-GND / {d['unconnected_total']} total"
+        )
+        for u in d["unconnected_details"][:10]:
+            hint = f" [near: {u['nearest_track']}]" if u.get("nearest_track") else ""
+            pair = " <-> ".join(u["items"]) if u["items"] else u["description"]
+            lines.append(f"    UNCONN {pair}{hint}")
+    if sc.get("power_width_issues"):
+        lines.append("  Thin power rails:")
+        for pw in sc["power_width_issues"][:10]:
+            lines.append(f"    {pw['net']:20s}: min={pw['min_w']:.2f}mm max={pw['max_w']:.2f}mm (expected >= {pw['expected_w']:.2f}mm, {pw['source']})")
+    if sc.get("top_detours"):
+        lines.append("  Top detours (act / MST):")
+        for row in sc["top_detours"][:10]:
+            lines.append(
+                f"    {row['ratio']:5.2f}x  {row['actual_mm']:6.2f}/{row['mst_mm']:5.2f}mm  "
+                f"B={row['b_pct']:4.0f}%  {row['vias']:2d}v  {row['net']}"
+            )
+    return "\n".join(lines)
+
+
+def _load_drc_for_pcb(pcb_path: Path, run_drc: bool, drc_json: Path | None) -> dict | None:
+    if drc_json is not None:
+        return json.loads(Path(drc_json).read_text(encoding="utf-8", errors="replace"))
+    if not run_drc:
+        return None
+    kicad_cli = find_kicad_cli()
+    with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tf:
+        out_json = Path(tf.name)
+    try:
+        res = subprocess.run(
+            [kicad_cli, "pcb", "drc", "--format", "json", "--units", "mm", "--output", str(out_json), str(pcb_path)],
+            capture_output=True,
+            text=True,
+        )
+        if not out_json.exists():
+            sys.exit(res.stderr.strip() or f"ERROR: kicad-cli drc exited {res.returncode}")
+        return json.loads(out_json.read_text(encoding="utf-8", errors="replace"))
+    finally:
+        out_json.unlink(missing_ok=True)
+
+
+def cmd_layout_check(args: argparse.Namespace) -> None:
+    pcb_arg = getattr(args, "pcb", None)
+    if pcb_arg is not None:
+        pcb_path = Path(pcb_arg).resolve()
+        if not pcb_path.is_file():
+            sys.exit(f"ERROR: PCB file not found: {pcb_path}")
+        drc_data = _load_drc_for_pcb(pcb_path, getattr(args, "drc", False), getattr(args, "drc_json", None))
+        sc = compute_route_scorecard(pcb_path, top_n=getattr(args, "top", 10), drc_data=drc_data)
+        if getattr(args, "json", False):
+            print(json.dumps(sc, indent=2))
+            return
+        print(format_route_scorecard(sc))
+        audit_scripts = Path(__file__).resolve().parents[2] / "auditing-pcb-design" / "scripts"
+        if audit_scripts.is_dir():
+            if str(audit_scripts) not in sys.path:
+                sys.path.insert(0, str(audit_scripts))
+            import layout_checks  # noqa: E402
+
+            lq = layout_checks.audit_layout_quality(pcb_path)
+            lq.pop("_geom", None)
+            print(f"Geometry ({pcb_path.name}): {layout_checks.format_geometry_summary(lq)}")
+            trace_only = (lq.get("power_polygons") or {}).get("trace_only") or []
+            if trace_only:
+                print(f"  Trace-only power nets ({len(trace_only)}): {', '.join(trace_only[:8])}")
+            for w in (lq.get("copper_balance") or {}).get("warnings") or []:
+                print(f"  CuBal WARN: {w}")
+        return
+
     b = KiCad().get_board()
     tracks = b.get_tracks()
     vias = b.get_vias()
@@ -408,6 +716,108 @@ def cmd_layout_check(_args: argparse.Namespace) -> None:
     cmd_check_via_in_pad(argparse.Namespace(tol_mm=0.35))
 
 
+def _match_project_netclass(pro: dict, net_name: str) -> dict | None:
+    classes = {c.get("name"): c for c in pro.get("net_settings", {}).get("classes", []) if c.get("name")}
+    patterns = pro.get("net_settings", {}).get("netclass_patterns") or []
+    best: dict | None = None
+    best_prio = 10**9
+    for pat in patterns:
+        if fnmatch.fnmatch(net_name, pat.get("pattern", "")):
+            cls = classes.get(pat.get("netclass"))
+            if cls is not None:
+                prio = int(cls.get("priority", 10**8))
+                if prio < best_prio:
+                    best_prio = prio
+                    best = cls
+    return best
+
+
+def load_project_power_widths(pcb_path: Path, power_nets: list[str]) -> tuple[list[float], list[str]] | None:
+    """Resolve per-net power widths from .kicad_pro netclasses, flagging nets stuck on Default."""
+    pro_path = pcb_path.with_suffix(".kicad_pro")
+    if not pro_path.is_file() or not power_nets:
+        return None
+    try:
+        pro = json.loads(pro_path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    widths: list[float] = []
+    unmatched: list[str] = []
+    for net in power_nets:
+        cls = _match_project_netclass(pro, net)
+        if cls is not None and cls.get("name") != "Default":
+            widths.append(round(float(cls.get("track_width") or 0.4), 4))
+        else:
+            unmatched.append(net)
+            widths.append(0.4)
+    return widths, unmatched
+
+
+def _find_power_width_issues(pcb_path: Path, per_net: dict[str, dict]) -> list[dict]:
+    pro_path = pcb_path.with_suffix(".kicad_pro")
+    pro: dict | None = None
+    if pro_path.is_file():
+        try:
+            pro = json.loads(pro_path.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, json.JSONDecodeError):
+            pro = None
+    issues: list[dict] = []
+    for net, st in sorted(per_net.items()):
+        if not _is_power_or_gnd_net(net) or net == "GND" or not st["widths"]:
+            continue
+        cls = _match_project_netclass(pro, net) if pro else None
+        if cls is not None and cls.get("name", "").startswith("Power_"):
+            expected = float(cls.get("track_width") or 0.4)
+            source = cls["name"]
+        else:
+            expected = 0.4
+            source = "default-unclassified"
+        mn, mx = min(st["widths"]), max(st["widths"])
+        if mx + 1e-6 < expected or mn + 1e-6 < min(0.25, expected):
+            issues.append({
+                "net": net,
+                "min_w": mn,
+                "max_w": mx,
+                "expected_w": expected,
+                "source": source,
+            })
+    return issues
+
+
+def load_project_via_defaults(pcb_path: Path) -> tuple[float, float] | None:
+    """Derive safe (via_size_mm, via_drill_mm) from the companion .kicad_pro file."""
+    pro_path = pcb_path.with_suffix(".kicad_pro")
+    if not pro_path.is_file():
+        return None
+    try:
+        pro = json.loads(pro_path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    rules = pro.get("board", {}).get("design_settings", {}).get("rules", {})
+    min_ann = float(rules.get("min_via_annular_width") or 0.0)
+    min_dia = float(rules.get("min_via_diameter") or 0.0)
+    classes = pro.get("net_settings", {}).get("classes", [])
+    default_cls = next((c for c in classes if c.get("name") == "Default"), classes[0] if classes else {})
+    drill = float(default_cls.get("via_drill") or 0.3)
+    dia = max(float(default_cls.get("via_diameter") or 0.0), min_dia, drill + 2.0 * min_ann)
+    if dia <= 0 or drill <= 0:
+        return None
+    return round(dia, 4), round(drill, 4)
+
+
+def _apply_project_via_defaults(args: argparse.Namespace, in_pcb: Path, cmd: list[str]) -> None:
+    via_size = args.via_size
+    via_drill = args.via_drill
+    if via_size is None and via_drill is None:
+        pro_via = load_project_via_defaults(in_pcb)
+        if pro_via is not None:
+            via_size, via_drill = pro_via
+    if via_size is not None:
+        cmd.extend(["--via-size", str(via_size)])
+    if via_drill is not None:
+        cmd.extend(["--via-drill", str(via_drill)])
+
+
 def build_route_command(args: argparse.Namespace, kicad_py: str, route_py: Path, in_pcb: Path, out_pcb: Path) -> list[str]:
     """Assemble the route.py argv from wrapper options.
 
@@ -434,16 +844,22 @@ def build_route_command(args: argparse.Namespace, kicad_py: str, route_py: Path,
         cmd.append("--force-reroute")
     if args.power_nets:
         cmd.extend(["--power-nets", *args.power_nets])
-    if args.power_nets_widths:
+        if args.power_nets_widths:
+            cmd.extend(["--power-nets-widths", *[str(w) for w in args.power_nets_widths]])
+        else:
+            auto_pw = load_project_power_widths(in_pcb, args.power_nets)
+            if auto_pw is not None:
+                widths, _ = auto_pw
+                cmd.extend(["--power-nets-widths", *[str(w) for w in widths]])
+    elif args.power_nets_widths:
         cmd.extend(["--power-nets-widths", *[str(w) for w in args.power_nets_widths]])
     if args.ordering:
         cmd.extend(["--ordering", args.ordering])
+    if getattr(args, "grid_step", None) is not None:
+        cmd.extend(["--grid-step", str(args.grid_step)])
     via_cost = 150 if args.via_cost is None else args.via_cost
     cmd.extend(["--via-cost", str(via_cost)])
-    if args.via_size is not None:
-        cmd.extend(["--via-size", str(args.via_size)])
-    if args.via_drill is not None:
-        cmd.extend(["--via-drill", str(args.via_drill)])
+    _apply_project_via_defaults(args, in_pcb, cmd)
     if args.bus:
         cmd.append("--bus")
     for group in args.length_match_groups:
@@ -481,15 +897,124 @@ def build_route_diff_command(
         cmd.append("--force-reroute")
     if args.ordering:
         cmd.extend(["--ordering", args.ordering])
+    if getattr(args, "grid_step", None) is not None:
+        cmd.extend(["--grid-step", str(args.grid_step)])
     via_cost = 150 if args.via_cost is None else args.via_cost
     cmd.extend(["--via-cost", str(via_cost)])
-    if args.via_size is not None:
-        cmd.extend(["--via-size", str(args.via_size)])
-    if args.via_drill is not None:
-        cmd.extend(["--via-drill", str(args.via_drill)])
+    _apply_project_via_defaults(args, in_pcb, cmd)
     if getattr(args, "strict_sizes", False):
         cmd.append("--strict-sizes")
     return cmd
+
+
+def check_dru_mixed_groups(pcb_path: Path, nets: list[str]) -> list[str]:
+    """Warn if a companion .kicad_dru custom clearance rule binds some but not all nets in a route batch."""
+    dru_path = pcb_path.with_suffix(".kicad_dru")
+    if not dru_path.is_file() or not nets:
+        return []
+    text = dru_path.read_text(encoding="utf-8", errors="ignore")
+    warnings: list[str] = []
+    for m in re.finditer(r'\(rule\s+"([^"]+)"(.*?)\)\s*(?=\(rule\b|\Z)', text, re.S):
+        rule_name, body = m.group(1), m.group(2)
+        if "clearance" not in body:
+            continue
+        conds = re.findall(r'\(condition\s+"([^"]+)"\)', body)
+        if not conds:
+            continue
+        cond_text = " ".join(conds)
+        net_pats = re.findall(r"A\.NetName\s*==\s*'([^']+)'|B\.NetName\s*==\s*'([^']+)'", cond_text)
+        nc_pats = re.findall(r"A\.NetClass\s*==\s*'([^']+)'|B\.NetClass\s*==\s*'([^']+)'", cond_text)
+        bound_names = {a or b for a, b in net_pats}
+        if not bound_names and not nc_pats:
+            continue
+        if bound_names:
+            hit = [n for n in nets if n in bound_names]
+            miss = [n for n in nets if n not in bound_names]
+            if hit and miss:
+                warnings.append(
+                    f"DRU rule {rule_name!r} binds {len(hit)}/{len(nets)} nets in this batch; "
+                    f"split bound ({', '.join(hit[:4])}) from unbound nets to avoid over-stamping clearances."
+                )
+    return warnings
+
+
+def check_gnd_pour_fanout_clearance(pcb_path: Path) -> list[str]:
+    """Warn if inner-layer GND pour clearance exceeds 0.20 mm around fine-pitch (<=0.55 mm) packages."""
+    if not pcb_path.is_file():
+        return []
+    text = pcb_path.read_text(encoding="utf-8", errors="ignore")
+    inner_clrs: list[tuple[str, float]] = []
+    for zm in re.finditer(r"\n\t\(zone\b(.*?)(?=\n\t\(zone\b|\n\t\(group\b|\Z)", text, re.S):
+        blk = zm.group(1)
+        if "(keepout" in blk:
+            continue
+        nm = re.search(r'\(net_name\s+"([^"]*)"\)', blk)
+        lm = re.search(r'\(layer\s+"([^"]+)"\)', blk)
+        cm = re.search(r'\(clearance\s+([0-9.]+)\)', blk)
+        if nm and nm.group(1).upper() == "GND" and lm and lm.group(1) in ("In1.Cu", "In2.Cu") and cm:
+            val = float(cm.group(1))
+            if val > 0.205:
+                inner_clrs.append((lm.group(1), val))
+    if not inner_clrs:
+        return []
+    fine_refs: list[str] = []
+    for fm in re.finditer(r'\n\t\(footprint\s+"[^"]+"(.*?)(?=\n\t\(footprint\s+|\n\t\(segment|\n\t\(via|\n\t\(zone|\Z)', text, re.S):
+        blk = fm.group(1)
+        rm = re.search(r'\(property\s+"Reference"\s+"([^"]+)"', blk)
+        if not rm:
+            continue
+        pts = [(float(x), float(y)) for x, y in re.findall(r'\(pad\s+"[^"]+"\s+smd\b.*?\(at\s+([0-9.-]+)\s+([0-9.-]+)', blk, re.S)]
+        if len(pts) < 8:
+            continue
+        min_d = min(
+            (math.hypot(pts[i][0] - pts[j][0], pts[i][1] - pts[j][1]) for i in range(len(pts)) for j in range(i + 1, len(pts))),
+            default=99.0,
+        )
+        if 0.05 < min_d <= 0.55:
+            fine_refs.append(f"{rm.group(1)}({min_d:.2f}mm)")
+    if not fine_refs:
+        return []
+    layers = ", ".join(f"{lay}={clr:.2f}mm" for lay, clr in inner_clrs)
+    return [f"GND pour clearance ({layers}) exceeds 0.20mm around fine-pitch part(s) {', '.join(fine_refs[:5])}; lower to 0.20mm for cleaner escape."]
+
+
+def summarize_krt_stdout(stdout: str) -> dict:
+    """Extract compact routing outcome and rescue diagnostics from KiCadRoutingTools stdout."""
+    rescued: list[str] = []
+    failed_single: list[str] = []
+    open_single: list[str] = []
+    mp_edges_failed = 0
+    plane_web_refs: list[str] = []
+    off_grid_hints = 0
+    routed = 0
+    failed = 0
+    for line in stdout.splitlines():
+        if "JSON_SUMMARY:" in line:
+            try:
+                data = json.loads(line.split("JSON_SUMMARY:", 1)[1].strip())
+                routed += int(data.get("successful", 0) or 0)
+                failed += int(data.get("failed", 0) or 0)
+                mp_edges_failed += int(data.get("multipoint_edges_failed", 0) or 0)
+                rescued.extend((data.get("rescue") or {}).get("recovered") or [])
+                failed_single.extend(data.get("failed_single") or [])
+                open_single.extend(data.get("open_single") or [])
+            except Exception:
+                pass
+        pw = re.search(r"plane web under ([A-Za-z0-9_]+)", line)
+        if pw and pw.group(1) not in plane_web_refs:
+            plane_web_refs.append(pw.group(1))
+        if "off the 0.1 mm grid" in line:
+            off_grid_hints += 1
+    return {
+        "routed": routed,
+        "failed": failed,
+        "mp_edges_failed": mp_edges_failed,
+        "rescued": list(dict.fromkeys(rescued)),
+        "failed_single": list(dict.fromkeys(failed_single)),
+        "open_single": list(dict.fromkeys(open_single)),
+        "plane_web_refs": plane_web_refs,
+        "off_grid_hints": off_grid_hints,
+    }
 
 
 def _run_krt_router(args: argparse.Namespace, script_name: str, cmd_builder) -> None:
@@ -502,19 +1027,48 @@ def _run_krt_router(args: argparse.Namespace, script_name: str, cmd_builder) -> 
 
     in_pcb = Path(args.pcb).resolve()
     out_pcb = Path(args.out).resolve() if args.out else in_pcb
+    for w in check_dru_mixed_groups(in_pcb, args.nets):
+        print(f"PREFLIGHT WARN: {w}")
+    for w in check_gnd_pour_fanout_clearance(in_pcb):
+        print(f"PREFLIGHT WARN: {w}")
     before = net_copper_stats(in_pcb, args.nets)
     cmd = cmd_builder(args, kicad_py, script_py, in_pcb, out_pcb)
 
+    if args.via_size is None and args.via_drill is None:
+        pro_via = load_project_via_defaults(in_pcb)
+        if pro_via is not None:
+            print(f"Auto via defaults from .kicad_pro: size={pro_via[0]}mm drill={pro_via[1]}mm")
+    if getattr(args, "power_nets", None) and not getattr(args, "power_nets_widths", None):
+        auto_pw = load_project_power_widths(in_pcb, args.power_nets)
+        if auto_pw is not None:
+            widths, unmatched = auto_pw
+            pairs = ", ".join(f"{n}={w}mm" for n, w in zip(args.power_nets, widths))
+            print(f"Auto power widths from .kicad_pro: {pairs}")
+            if unmatched:
+                print(f"WARNING: power net(s) missing Power_* netclass pattern in .kicad_pro (defaulted to 0.4mm): {', '.join(unmatched)}")
     timeout_s = args.timeout if args.timeout is not None else (45 if args.out else 300)
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s)
     except subprocess.TimeoutExpired:
+        print(f"ERROR: {script_name} timed out after {timeout_s}s; checking partial copper on {out_pcb.name}:")
+        if out_pcb.is_file():
+            print_net_delta(before, net_copper_stats(out_pcb, args.nets))
         sys.exit(f"ERROR: {script_name} timed out after {timeout_s}s")
     for line in res.stdout.splitlines():
         if line.startswith(("JSON_IMPROVEMENT_GATE:", "JSON_SUMMARY_MIN:", "VIA_IN_PAD_JSON:", "EXIT=")):
             print(line)
         elif re.search(r"(?i)\b(error|warning|failed|unrouted|refused|skipped)\b", line):
             print(f"router: {line.strip()}")
+    rs = summarize_krt_stdout(res.stdout)
+    if rs["rescued"] or rs["mp_edges_failed"] or rs["plane_web_refs"] or rs["off_grid_hints"]:
+        parts = [f"routed={rs['routed']}", f"failed={rs['failed']}", f"mp_fail={rs['mp_edges_failed']}"]
+        if rs["rescued"]:
+            parts.append(f"rescued={len(rs['rescued'])} ({', '.join(rs['rescued'][:6])})")
+        if rs["plane_web_refs"]:
+            parts.append(f"plane_web={','.join(rs['plane_web_refs'])}")
+        if rs["off_grid_hints"]:
+            parts.append(f"off_grid_hints={rs['off_grid_hints']} (try --grid-step 0.05)")
+        print("ROUTE_SUMMARY: " + " | ".join(parts))
     if res.stderr.strip():
         print(f"router stderr: {res.stderr.strip()}")
     if res.returncode != 0:
@@ -594,11 +1148,37 @@ def _run_pcbnew_op(subcmd: str, pcb_path: Path, extra_args: list[str], check_drc
 
 
 def cmd_add_zone(args: argparse.Namespace) -> None:
-    _run_pcbnew_op(
-        "add-zone", args.pcb,
-        ["--net", args.net, "--layer", args.layer, "--x0", str(args.x0), "--y0", str(args.y0), "--x1", str(args.x1), "--y1", str(args.y1), "--priority", str(args.priority)],
-        args.check_drc, args.reload,
-    )
+    extra = [
+        "--net", args.net, "--layer", args.layer, "--priority", str(args.priority),
+        "--clearance", str(args.clearance), "--min-thickness", str(args.min_thickness),
+        "--island-mode", str(args.island_mode), "--chamfer", str(args.chamfer),
+    ]
+    if args.pts:
+        extra.extend(["--pts", *args.pts])
+    else:
+        if None in (args.x0, args.y0, args.x1, args.y1):
+            sys.exit("ERROR: add-zone requires either --x0/--y0/--x1/--y1 or --pts")
+        extra.extend(["--x0", str(args.x0), "--y0", str(args.y0), "--x1", str(args.x1), "--y1", str(args.y1)])
+    if args.pad_connect:
+        extra.extend(["--pad-connect", args.pad_connect])
+    _run_pcbnew_op("add-zone", args.pcb, extra, args.check_drc, args.reload)
+
+
+def cmd_add_power_pour(args: argparse.Namespace) -> None:
+    extra = [
+        "--nets", *args.nets, "--layer", args.layer,
+        "--pad-margin-mm", str(args.pad_margin_mm), "--cluster-gap-mm", str(args.cluster_gap_mm),
+        "--priority", str(args.priority), "--clearance", str(args.clearance),
+        "--min-thickness", str(args.min_thickness), "--chamfer", str(args.chamfer),
+        "--pad-connect", args.pad_connect,
+    ]
+    if args.include_single:
+        extra.append("--include-single")
+    if args.force:
+        extra.append("--force")
+    if args.refill:
+        extra.append("--refill")
+    _run_pcbnew_op("add-power-pour", args.pcb, extra, args.check_drc, args.reload)
 
 
 def cmd_add_bcu_gnd_pour(args: argparse.Namespace) -> None:
@@ -737,16 +1317,21 @@ def cmd_drc(args: argparse.Namespace) -> None:
 
     violations = data.get("violations", [])
     errors = [v for v in violations if v.get("severity") == "error"]
+    zone_errors = [v for v in errors if _classify_zone_drc_error(v)]
+    non_zone_errors = [v for v in errors if not _classify_zone_drc_error(v)]
     warnings = [v for v in violations if v.get("severity") == "warning"]
     unconnected = data.get("unconnected_items", [])
     print(f"DRC {pcb.name}: {len(errors)} errors, {len(warnings)} warnings, {len(unconnected)} unconnected")
-    for item in errors[: args.max_items]:
+    if zone_errors:
+        print(f"  Error breakdown: {len(non_zone_errors)} non-zone, {len(zone_errors)} zone (clearance/hole_clearance)")
+    shown_errors = non_zone_errors if getattr(args, "hide_zone_errors", False) else errors
+    for item in shown_errors[: args.max_items]:
         print(f"  E {item.get('type')}: {item.get('description')}")
         for it in item.get("items", [])[:2]:
             pos = it.get("pos", {})
             print(f"      - {it.get('description')} @ ({pos.get('x')}, {pos.get('y')})")
-    if len(errors) > args.max_items:
-        print(f"  ... {len(errors) - args.max_items} more error(s)")
+    if len(shown_errors) > args.max_items:
+        print(f"  ... {len(shown_errors) - args.max_items} more error(s)")
     for item in unconnected[: args.max_items]:
         print(f"  U {item.get('description')}")
         for it in item.get("items", [])[:3]:
@@ -754,7 +1339,8 @@ def cmd_drc(args: argparse.Namespace) -> None:
             print(f"      - {it.get('description')} @ ({pos.get('x')}, {pos.get('y')})")
     if args.json_out:
         print(f"JSON: {args.json_out}")
-    if args.fail_on_error and (errors or unconnected):
+    fail_errors = non_zone_errors if getattr(args, "hide_zone_errors", False) else errors
+    if args.fail_on_error and (fail_errors or unconnected):
         sys.exit(1)
 
 
@@ -2062,6 +2648,7 @@ def main() -> None:
     )
     rt.add_argument("--via-size", type=float, default=None, help="Via outer diameter in mm (default: board netclass)")
     rt.add_argument("--via-drill", type=float, default=None, help="Via drill in mm (default: board netclass)")
+    rt.add_argument("--grid-step", type=float, default=None, help="Routing grid step in mm (e.g. 0.05 or 0.025 for off-grid pads)")
     rt.add_argument("--bus", action="store_true", help="Enable bus-group route planning")
     rt.add_argument(
         "--length-match-group",
@@ -2129,7 +2716,12 @@ def main() -> None:
 
     cd = sub.add_parser("clean-dangling", help="Delete track_dangling and via_dangling items via DRC + kipy")
     cd.add_argument("--reload", action="store_true")
-    sub.add_parser("layout-check", help="Compact copper layout compliance check (USB skew, power widths, distances, via-in-pad)")
+    lc = sub.add_parser("layout-check", help="Compact copper layout & route-to-placement scorecard (live GUI or offline PCB)")
+    lc.add_argument("pcb", nargs="?", type=Path, default=None, help="Optional .kicad_pcb path for offline route scorecard")
+    lc.add_argument("--drc", action="store_true", help="Run headless kicad-cli DRC for unconnected/blocking-net hints")
+    lc.add_argument("--drc-json", type=Path, default=None, help="Reuse an existing kicad-cli DRC JSON report")
+    lc.add_argument("--top", type=int, default=10, help="Rows to show for top detours / unconnected details")
+    lc.add_argument("--json", action="store_true", help="Emit scorecard JSON")
 
     rp = sub.add_parser("check-ref-plane", help="Report where signal tracks leave their reference plane (KiCadRoutingTools)")
     rp.add_argument("pcb", type=Path)
@@ -2145,17 +2737,40 @@ def main() -> None:
     pd_cmd.add_argument("--temp-rise", type=float, default=None)
     pd_cmd.add_argument("--json", type=Path, default=None)
 
-    az = sub.add_parser("add-zone", help="Add a rectangular copper pour zone via pcbnew and refill")
+    az = sub.add_parser("add-zone", help="Add a rectangular or custom copper pour zone via pcbnew and refill")
     az.add_argument("pcb", type=Path)
     az.add_argument("--net", required=True)
     az.add_argument("--layer", default="F.Cu")
-    az.add_argument("--x0", type=float, required=True)
-    az.add_argument("--y0", type=float, required=True)
-    az.add_argument("--x1", type=float, required=True)
-    az.add_argument("--y1", type=float, required=True)
+    az.add_argument("--x0", type=float, default=None)
+    az.add_argument("--y0", type=float, default=None)
+    az.add_argument("--x1", type=float, default=None)
+    az.add_argument("--y1", type=float, default=None)
+    az.add_argument("--pts", nargs="+", default=None, help="Custom polygon vertices as x,y pairs")
     az.add_argument("--priority", type=int, default=1)
+    az.add_argument("--clearance", type=float, default=0.2)
+    az.add_argument("--min-thickness", type=float, default=0.2)
+    az.add_argument("--island-mode", type=int, choices=[0, 1, 2], default=0)
+    az.add_argument("--chamfer", type=float, default=0.0)
+    az.add_argument("--pad-connect", choices=["solid", "thermal"], default=None)
     az.add_argument("--check-drc", action="store_true")
     az.add_argument("--reload", action="store_true")
+
+    ap = sub.add_parser("add-power-pour", help="Auto-generate chamfered outer-layer polygons around clustered power/SW pads")
+    ap.add_argument("pcb", type=Path)
+    ap.add_argument("--nets", nargs="+", required=True)
+    ap.add_argument("--layer", default="F.Cu")
+    ap.add_argument("--pad-margin-mm", type=float, default=0.45)
+    ap.add_argument("--cluster-gap-mm", type=float, default=8.0)
+    ap.add_argument("--priority", type=int, default=2)
+    ap.add_argument("--clearance", type=float, default=0.2)
+    ap.add_argument("--min-thickness", type=float, default=0.2)
+    ap.add_argument("--chamfer", type=float, default=0.3)
+    ap.add_argument("--pad-connect", choices=["solid", "thermal"], default="solid")
+    ap.add_argument("--include-single", action="store_true")
+    ap.add_argument("--force", action="store_true")
+    ap.add_argument("--refill", action="store_true")
+    ap.add_argument("--check-drc", action="store_true")
+    ap.add_argument("--reload", action="store_true")
 
     bp = sub.add_parser("add-bcu-gnd-pour", help="Add a full B.Cu GND copper pour via pcbnew_ops")
     bp.add_argument("pcb", type=Path)
@@ -2197,6 +2812,7 @@ def main() -> None:
     dr.add_argument("--schematic-parity", action="store_true", help="Also compare the layout against the schematic")
     dr.add_argument("--json-out", type=Path, default=None, help="Keep the raw JSON report at this path")
     dr.add_argument("--max-items", type=int, default=10, help="Detail rows to print per category")
+    dr.add_argument("--hide-zone-errors", action="store_true", help="Filter unrefilled-zone clearance/hole_clearance errors in detail output and --fail-on-error")
     dr.add_argument("--fail-on-error", action="store_true", help="Exit 1 if any error or unconnected item remains")
 
     sub.add_parser("reload", help="Revert the open KiCad GUI board from disk (after a headless edit)")
@@ -2390,6 +3006,7 @@ def main() -> None:
         "check-ref-plane": cmd_check_ref_plane,
         "check-power-drop": cmd_check_power_drop,
         "add-zone": cmd_add_zone,
+        "add-power-pour": cmd_add_power_pour,
         "add-bcu-gnd-pour": cmd_add_bcu_gnd_pour,
         "add-gnd-stitch-vias": cmd_add_gnd_stitch_vias,
         "add-ep-vias": cmd_add_ep_vias,
