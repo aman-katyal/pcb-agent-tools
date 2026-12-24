@@ -1257,8 +1257,10 @@ class NewCliToolsTests(unittest.TestCase):
         import layout_checks
         txt = layout_checks.format_geometry_summary({
             "power_polygons": {"trace_only": ["12 V", "5 V"]},
+            "power_pour_bridges": [{"net": "12 V", "len_mm": 60.5}],
             "copper_balance": {"by_layer_pct": {"F.Cu": 7.8, "B.Cu": 2.9}},
         })
+        self.assertIn("PourBridges=1", txt)
         self.assertIn("TraceOnlyPwr=2", txt)
         self.assertIn("Cu(F/B)=7.8/2.9%", txt)
 

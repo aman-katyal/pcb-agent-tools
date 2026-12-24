@@ -718,7 +718,7 @@ def check_non_orthogonal_passives(pcb_text: str) -> list[dict]:
     return hits
 
 
-_POWER_WIDTH_EXEMPT_TOKENS = ("GND", "3.3 V", "5 V", "12 V", "SYS_LOAD", "VBUS", "VBAT", "PWR", "-SW)", "VIN", "J5-Pin_1", "J4-Pin_1", "OUT1", "OUT2")
+_POWER_WIDTH_EXEMPT_TOKENS = ("GND", "3.3 V", "5 V", "12 V", "SYS_LOAD", "VBUS", "VBAT", "-SW)", "VIN", "J5-Pin_1", "OUT1", "OUT2")
 
 
 def check_signal_width_steps(segments: list[dict], power_nets: set[str] | None = None) -> list[dict]:
@@ -1321,6 +1321,8 @@ LAYOUT_GEOMETRY_KEYS: tuple[tuple[str, str], ...] = (
     ("RedundantFat", "redundant_fat_traces"),
     ("PadlessStubs", "padless_pour_artifacts"),
     ("FatBlobs", "overlapping_blob_traces"),
+    ("PourBridges", "power_pour_bridges"),
+    ("ExcessVias", "excessive_vias"),
 )
 
 
@@ -1554,7 +1556,8 @@ def collect_layout_findings(lq: dict) -> list[dict]:
     for item in lq.get("non_orthogonal_passives", []):
         out.append({"check": "non_orthogonal_passives", "kind": "non_orthogonal_passive", "severity": "note", "net": item["ref"], "layer": "", "x": item["x"], "y": item["y"], "message": f"Passive {item['ref']} rotated {item['rot_deg']} deg (prefer 0/90/180/270)"})
     for item in lq.get("excessive_vias", []):
-        out.append({"check": "excessive_vias", "kind": "excessive_vias", "severity": "note", "net": item["net"], "layer": "F.Cu/B.Cu", "x": None, "y": None, "message": f"{item['vias']} vias across {item['pads']} pads"})
+        sev = "warning" if item["pads"] == 2 and item["vias"] >= 4 else "note"
+        out.append({"check": "excessive_vias", "kind": "excessive_vias", "severity": sev, "net": item["net"], "layer": "F.Cu/B.Cu", "x": None, "y": None, "message": f"{item['vias']} vias across {item['pads']} pads"})
     for item in lq.get("route_detours", []):
         out.append({"check": "route_detours", "kind": "route_detour", "severity": "note", "net": item["net"], "layer": "", "x": None, "y": None, "message": f"{item['len_mm']}mm routed vs {item['mst_mm']}mm MST ({item['ratio']}x)"})
     for item in lq.get("fragmented_traces", []):
