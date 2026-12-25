@@ -241,18 +241,27 @@ def _find_joint_angle_hits(
         if len(vecs) < 2:
             continue
         if exempt_t_junctions and len(vecs) >= 3:
-            is_t = False
+            is_branch = False
             for a in range(len(vecs)):
                 for b in range(a + 1, len(vecs)):
                     la, lb = math.hypot(vecs[a][0], vecs[a][1]), math.hypot(vecs[b][0], vecs[b][1])
                     if la > 0 and lb > 0:
                         c = (vecs[a][0] * vecs[b][0] + vecs[a][1] * vecs[b][1]) / (la * lb)
                         if math.degrees(math.acos(max(-1.0, min(1.0, c)))) >= 175.0:
-                            is_t = True
+                            is_branch = True
                             break
-                if is_t:
+                if is_branch:
                     break
-            if is_t:
+            if not is_branch and len(vecs) == 3:
+                angles = sorted(math.degrees(math.atan2(v[1], v[0])) % 360.0 for v in vecs)
+                gaps = [
+                    angles[1] - angles[0],
+                    angles[2] - angles[1],
+                    360.0 - (angles[2] - angles[0]),
+                ]
+                if min(gaps) >= 85.0:
+                    is_branch = True
+            if is_branch:
                 continue
         for i in range(len(vecs)):
             for j in range(i + 1, len(vecs)):
@@ -1628,8 +1637,8 @@ def audit_layout_quality(pcb_path: Path) -> dict:
     diel_h = _outer_dielectric_mm(text)
     graph = build_copper_graph(geom["zones"], geom["segments"], geom["vias"], geom["all_pads"])
     res = {
-        "acute_angles": check_acute_angles(geom["segments"], vias=geom["vias"], pads=geom["smd_pads"]),
-        "right_angles": check_right_angles(geom["segments"], vias=geom["vias"], pads=geom["smd_pads"]),
+        "acute_angles": check_acute_angles(geom["segments"], vias=geom["vias"], pads=geom["all_pads"]),
+        "right_angles": check_right_angles(geom["segments"], vias=geom["vias"], pads=geom["all_pads"]),
         "non_octilinear": check_non_octilinear(geom["segments"]),
         "diff_pairs": check_diff_pairs(geom["segments"], geom["vias"], pads=geom["all_pads"], non_hs_nets=bc12_nets, dielectric_h_mm=diel_h),
         "tee_stubs": check_tee_stubs(geom["segments"], pads=geom["all_pads"], high_speed_nets=roles["high_speed"]),

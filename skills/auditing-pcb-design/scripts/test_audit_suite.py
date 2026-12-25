@@ -297,6 +297,14 @@ class TestLayoutQualityChecks(unittest.TestCase):
         ]
         self.assertEqual(check_right_angles(t_segs), [])
 
+        # Degree-3 octilinear Y-junction (135/135/90 deg) is also exempt from right_angles
+        y_segs = [
+            {"x1": 0.0, "y1": 0.0, "x2": 10.0, "y2": 0.0, "width": 0.4, "layer": "F.Cu", "net": "3.3 V"},
+            {"x1": 10.0, "y1": 0.0, "x2": 12.0, "y2": 2.0, "width": 0.4, "layer": "F.Cu", "net": "3.3 V"},
+            {"x1": 10.0, "y1": 0.0, "x2": 12.0, "y2": -2.0, "width": 0.4, "layer": "F.Cu", "net": "3.3 V"},
+        ]
+        self.assertEqual(check_right_angles(y_segs), [])
+
     def test_excessive_vias_detours_and_fragmented_traces(self) -> None:
         from layout_checks import check_excessive_vias, check_fragmented_traces, check_route_detours
 
